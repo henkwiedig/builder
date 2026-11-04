@@ -16,6 +16,9 @@ config BR2_PACKAGE_OPENIPC_BSEL
 	    in one of the two (primary form in gpt0, backup form in gpt1);
 	    a switch writes it into the other and then erases the old one,
 	    as the stock U-Boot's upgrade does
+	  - "gpt" (the same on the P1 SKY AIO's SPI-NOR): the primary copy
+	    at the start of "gpt", the backup in the chip's last sectors,
+	    through the whole-chip mtd
 
 	  Installs /usr/bin/openipc-bsel, CLI-compatible with the stock tool:
 	    openipc-bsel check_flash      read the bank the bootloader boots
@@ -23,6 +26,7 @@ config BR2_PACKAGE_OPENIPC_BSEL
 	                                  or the userapp ubi.mtd= names)
 	    openipc-bsel set 0|1          switch the next boot to bank 0/1
 
-	  Enabled by hi3516cv6xx_artosyn_caddx-ascent-lite's and
-	  ar9311_artosyn_artlynk-p1's defconfigs. Not device-specific by
+	  Enabled by hi3516cv6xx_artosyn_caddx-ascent-lite's,
+	  ar9311_artosyn_artlynk-p1's and ar9311_artosyn_artlynk-p1-aio's
+	  defconfigs. Not device-specific by
 	  construction: it locates the partition by name.

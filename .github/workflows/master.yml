@@ -330,7 +330,8 @@ jobs:
           # image apart with ubi_reader and python3's lzo module, and the board's
           # post-image packs the OpenIPC image with lzo; the host's python3, not
           # a Buildroot one. Its AR8030 firmware comes from CADDX's image too.
-          if [ "${NAME}" = ar9311_artosyn_artlynk-p1 ]; then
+          # The P1 SKY AIO (-aio) the same, on the AIO's stock image.
+          if [ "${NAME}" = ar9311_artosyn_artlynk-p1 ] || [ "${NAME}" = ar9311_artosyn_artlynk-p1-aio ]; then
             pipx install ubi_reader
             sudo apt-get update -qq && sudo apt-get install -y python3-lzo
           fi
@@ -378,7 +379,8 @@ jobs:
           # Images for the vendors' own update paths: the Caddx Ascent Lite's for
           # the stock CADDX_PCTool flasher (the device reads only the version
           # tokens after "Ascent_H_Sky"), the BetaFPV P1's for the goggles' air
-          # unit update and sysupgrade (P1_SKY_*.img; the P1 has no .tgz). Fixed
+          # unit update and sysupgrade (P1_SKY_*.img, P1_SKY_AIO_*.img for the
+          # AIO; the P1 has no .tgz). Fixed
           # name, so the rolling releases replace it instead of collecting one
           # per builder commit; the rest of the name is free-form.
           STOCKFW=$(find output/images -maxdepth 1 \( -name 'Ascent_H_Sky_*_OpenIPC_*.img' \

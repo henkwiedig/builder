@@ -1,16 +1,23 @@
 #!/bin/sh
 #
-# sysupgrade for the BetaFPV P1 (ar9311_artosyn_artlynk-p1): flashes an update
-# image in BetaFPV's stock format (Artosyn "ARTO", see /usr/sbin/arto) into
-# the slot that is NOT running, then makes that slot the active one.
+# sysupgrade for the BetaFPV P1 (ar9311_artosyn_artlynk-p1) and P1 SKY AIO
+# (ar9311_artosyn_artlynk-p1-aio): flashes an update image in BetaFPV's stock
+# format (Artosyn "ARTO", see /usr/sbin/arto) into the slot that is NOT
+# running, then makes that slot the active one.
 #
 # The image decides what is installed: BetaFPV's own P1_SKY_*.img brings stock
 # back, an OpenIPC one (P1_SKY_*_OpenIPC_*.img, customer version "OpenIPC")
 # installs OpenIPC. Each carries one slot's uboot, env, kernel, dtb and userapp,
-# plus the SPL and the vendor partition that both slots share; those two are
-# compared, never written: an image that would change them is refused (the
-# stock flasher is for that). factory, usr_data and usr_log stay as they are,
-# so stock comes back with its own settings and pairing.
+# plus the SPL and the vendor partition that both slots share (and on the
+# AIO's NOR the boot ROM's romcode); those are compared, never written: an
+# image that would change them is refused (the stock flasher is for that).
+# factory, usr_data and usr_log stay as they are, so stock comes back with its
+# own settings and pairing.
+#
+# The unit's flash says which images fit: the P1 SKY's SPI-NAND (partitions
+# gpt0/gpt1; images of flash type 2) or the AIO's SPI-NOR ("gpt"; flash type
+# 0, P1_SKY_AIO_*.img). On NAND userapp is a UBI device; on NOR it is the
+# squashfs itself, written raw.
 #
 # SinYine's F1 TX is the same board with Artosyn's reference firmware
 # (SinYine_F1_TX_*.bin); its stock image goes back in the same way. Its SPL is
@@ -27,16 +34,24 @@
 # see reset_overlay.
 #
 # An OpenIPC image also gets this system's settings: the U-Boot environment's
-# variables and, from the overlay, $OVERLAY_CARRY (passwords, ssh keys,
+# An OpenIPC image also gets this system's settings: the U-Boot environment's
+# variables and the overlay. On NAND each slot has its own overlay (a UBI
+# volume in its userapp), which gets $OVERLAY_CARRY (passwords, ssh keys,
 # /etc/default, and lifecycled's state: the AR8030 pairing, its paired marker
-# and the power level set). -n starts the new slot clean instead.
+# and the power level set). On NOR both slots share one (rootfs_data), so the
+# new slot starts with all of it, as any OpenIPC NOR camera does after an
+# upgrade. -n starts the new slot clean instead: on NOR by staging an empty
+# settings blob ("OPENIPC-OVL1", which /init honours on the first boot by
+# erasing rootfs_data), the overlay read-only until the reboot.
 #
 # --set-password sets root's password on what is flashed: in the new slot's
-# overlay for OpenIPC. Stock keeps its password in /etc/passwd on a read-only
+# overlay for OpenIPC (NOR: the shared one, or with -n in the blob, which
+# /init restores). Stock keeps its password in /etc/passwd on a read-only
 # squashfs; its run.sh runs /usrdata/run_dbg.sh instead of its own body when
-# /usrdata/buildtime matches the image's (and wipes /usrdata when it does not),
-# so that hook goes into usr_data: it bind-mounts a copy of /etc/passwd with
-# the new hash, then runs stock's run.sh with the hook check disabled.
+# /usrdata/buildtime matches the image's (and wipes /usrdata when it does
+# not), so that hook goes into usr_data (UBIFS on NAND, jffs2 on NOR): it
+# bind-mounts a copy of /etc/passwd with the new hash, then runs stock's run.sh
+# with the hook check disabled.
 
 OVERLAY_CARRY="etc/shadow etc/passwd etc/group etc/hostname etc/TZ etc/custom.ok
 etc/default etc/dropbear root/.ssh lib/firmware/ar8030"
@@ -54,10 +69,12 @@ cleanup() {
 	for m in "$WORK/ovl" "$WORK/rofs" "$WORK/usrdata"; do
 		mountpoint -q "$m" 2>/dev/null && umount "$m"
 	done
-	[ -e /dev/ubiblock${UBI_DEV}_0 ] && ubiblock --remove /dev/ubi${UBI_DEV}_0 2>/dev/null
-	for d in $UBI_DEV $UBI_USRDATA; do
-		[ -e /sys/class/ubi/ubi$d ] && ubidetach -d $d 2>/dev/null
-	done
+	if [ "$FLASH" = nand ]; then
+		[ -e /dev/ubiblock${UBI_DEV}_0 ] && ubiblock --remove /dev/ubi${UBI_DEV}_0 2>/dev/null
+		for d in $UBI_DEV $UBI_USRDATA; do
+			[ -e /sys/class/ubi/ubi$d ] && ubidetach -d $d 2>/dev/null
+		done
+	fi
 	rm -rf "$WORK"
 }
 
@@ -75,10 +92,10 @@ Usage: $0 --image=FILE | --url=URL [options]
 Without an image, -n (firstboot) resets this slot's settings to the image's,
 the AR8030 pairing included, and reboots.
 
-Flashes a P1 update image -- BetaFPV's stock P1_SKY_*.img, SinYine's stock
-SinYine_F1_TX_*.bin or an OpenIPC P1_SKY_*_OpenIPC_*.img -- into the slot that
-is not running, then makes it the active one. The running slot is never
-touched.
+Flashes a P1 update image -- BetaFPV's stock P1_SKY_*.img (P1_SKY_AIO_*.img
+on the AIO), SinYine's stock SinYine_F1_TX_*.bin or an OpenIPC one built on
+BetaFPV's -- into the slot that is not running, then makes it the active one.
+The running slot is never touched.
 
   --image=FILE          The update image (--archive=FILE works too).
   --url=URL             Download it first.
@@ -98,9 +115,13 @@ mtd() {
 	awk -v n="\"$1\"" '$4 == n { sub(":", "", $1); print "/dev/" $1 }' /proc/mtd
 }
 
-# md5 of the first $2 bytes of NAND partition $1 (bad blocks skipped).
-nand_md5() {
-	nanddump --bb=skipbad --omitoob -q -l "$2" "$1" 2>/dev/null | head -c "$2" | md5sum | cut -d' ' -f1
+# md5 of the first $2 bytes of partition $1 (on NAND, bad blocks skipped).
+part_md5() {
+	if [ "$FLASH" = nand ]; then
+		nanddump --bb=skipbad --omitoob -q -l "$2" "$1" 2>/dev/null
+	else
+		cat "$1" 2>/dev/null
+	fi | head -c "$2" | md5sum | cut -d' ' -f1
 }
 
 bad_blocks() {
@@ -144,9 +165,18 @@ check_shared() {
 	local name=$1 dev=$2 len want
 	len=$(img_len "$name")
 	[ -n "$len" ] || return 0
+	[ -n "$dev" ] || die "the image carries $name, this unit has no partition for it"
 	want=$(arto cat "$image" "$name" | md5sum | cut -d' ' -f1)
-	[ "$(nand_md5 "$dev" "$len")" = "$want" ] ||
+	[ "$(part_md5 "$dev" "$len")" = "$want" ] ||
 		die "the image carries a different $name than this unit has (shared by both slots): not flashed -- use the stock flasher for it"
+}
+
+# U-Boot environment config line for partition $1 (the stock environment is
+# 0x8000 bytes at its start), in the partition's own erase size.
+env_line() {
+	local es
+	es=$(cat "/sys/class/mtd/${1#/dev/}/erasesize")
+	echo "$1 0x0 0x8000 $(printf 0x%x "$es")"
 }
 
 # Writes the image's $1 to partition $2, unless it holds it already.
@@ -157,26 +187,35 @@ write_raw() {
 	arto cat "$image" "$src" > "$WORK/part" || die "cannot unpack $src"
 	len=$(wc -c < "$WORK/part")
 	want=$(md5sum < "$WORK/part" | cut -d' ' -f1)
-	if [ "$(nand_md5 "$dev" "$len")" = "$want" ]; then
+	if [ "$(part_md5 "$dev" "$len")" = "$want" ]; then
 		log "$dst: already the image's"
+		rm -f "$WORK/part"
 		return 0
 	fi
-	case $dst in
-	env*)
-		# the SPL reads the bootargs from here with code of its own, not
-		# known to skip a bad block
-		[ "$(bad_blocks "$dev")" = 0 ] ||
-			die "$dst has a bad block: not written (the SPL may not skip it there)"
-		;;
-	*) fits "$dev" "$len" || die "$dst: $len bytes do not fit its good blocks" ;;
-	esac
+	if [ "$FLASH" = nand ]; then
+		case $dst in
+		env*)
+			# the SPL reads the bootargs from here with code of its own,
+			# not known to skip a bad block
+			[ "$(bad_blocks "$dev")" = 0 ] ||
+				die "$dst has a bad block: not written (the SPL may not skip it there)"
+			;;
+		*) fits "$dev" "$len" || die "$dst: $len bytes do not fit its good blocks" ;;
+		esac
+	fi
 	log "writing $dst ($len bytes) ..."
-	# flash_erase first erases the whole partition in one go, which a bad
-	# block fails with error messages, then goes block by block, skipping it;
-	# a block it cannot erase it reports only that way, so the readback is
-	# the check
-	flash_erase -q "$dev" 0 0 2>/dev/null && nandwrite -p -q "$dev" "$WORK/part" || die "writing $dst failed"
-	[ "$(nand_md5 "$dev" "$len")" = "$want" ] || die "$dst: readback differs -- the slot is not usable"
+	if [ "$FLASH" = nand ]; then
+		# flash_erase first erases the whole partition in one go, which a
+		# bad block fails with error messages, then goes block by block,
+		# skipping it; a block it cannot erase it reports only that way,
+		# so the readback is the check
+		flash_erase -q "$dev" 0 0 2>/dev/null && nandwrite -p -q "$dev" "$WORK/part" ||
+			die "writing $dst failed"
+	else
+		# erases what the data covers, writes, compares
+		flashcp "$WORK/part" "$dev" || die "writing $dst failed"
+	fi
+	[ "$(part_md5 "$dev" "$len")" = "$want" ] || die "$dst: readback differs -- the slot is not usable"
 	rm -f "$WORK/part"
 }
 
@@ -202,9 +241,29 @@ hash_password() {
 	mkpasswd -m md5 "$password" || die "cannot hash the password"
 }
 
-# OpenIPC: this system's settings (unless -n) and --set-password into the new
-# slot's overlay.
-openipc_overlay() {
+# The new slot's rootfs, read-only on $WORK/rofs: its squashfs (NOR, or stock
+# on NAND through ubiblock) or its UBIFS (OpenIPC on NAND).
+mount_new_rootfs() {
+	mkdir -p "$WORK/rofs"
+	if [ "$FLASH" = nor ]; then
+		mount -t squashfs -o ro "$(echo "$userapp" | sed 's|/dev/mtd|/dev/mtdblock|')" "$WORK/rofs"
+	elif [ "$kind" = openipc ]; then
+		mount -t ubifs -o ro ubi$UBI_DEV:rootfs "$WORK/rofs"
+	else
+		ubiblock --create "$(ubi_vol $UBI_DEV userapp)" && wait_node /dev/ubiblock${UBI_DEV}_0 &&
+			mount -t squashfs -o ro /dev/ubiblock${UBI_DEV}_0 "$WORK/rofs"
+	fi
+}
+
+umount_new_rootfs() {
+	umount "$WORK/rofs"
+	[ "$FLASH" = nand ] && [ "$kind" = stock ] && ubiblock --remove "$(ubi_vol $UBI_DEV userapp)"
+	return 0
+}
+
+# NAND, OpenIPC: this system's settings (unless -n) and --set-password into
+# the new slot's overlay.
+openipc_overlay_nand() {
 	local p hash
 	[ -n "$carry" ] && [ -d /overlay/root ] || [ -n "$password" ] || return 0
 	ubi_vol $UBI_DEV rootfs_data >/dev/null || die "the new slot has no rootfs_data volume"
@@ -221,11 +280,10 @@ openipc_overlay() {
 	fi
 	if [ -n "$password" ]; then
 		if [ ! -e "$WORK/ovl/root/etc/shadow" ]; then
-			mkdir -p "$WORK/rofs" "$WORK/ovl/root/etc"
-			mount -t ubifs -o ro ubi$UBI_DEV:rootfs "$WORK/rofs" &&
-				cp -a "$WORK/rofs/etc/shadow" "$WORK/ovl/root/etc/shadow" ||
+			mkdir -p "$WORK/ovl/root/etc"
+			mount_new_rootfs && cp -a "$WORK/rofs/etc/shadow" "$WORK/ovl/root/etc/shadow" ||
 				die "cannot read the new rootfs's /etc/shadow"
-			umount "$WORK/rofs"
+			umount_new_rootfs
 		fi
 		hash=$(hash_password)
 		sed -i "s|^root:[^:]*:|root:$hash:|" "$WORK/ovl/root/etc/shadow" || die "cannot set the password"
@@ -235,44 +293,106 @@ openipc_overlay() {
 	umount "$WORK/ovl"
 }
 
-# firstboot. The firmware's /init has no reset hook for a UBI root, and the
-# rootfs_data volume is mounted under the running system, so its contents go
-# while it is in use and a forced reboot follows straight away; /init makes
+# NOR: stage the settings blob $1 (a gzipped tar of ./root, empty for none)
+# at the start of rootfs_data, which both slots share; /init restores it into
+# a freshly erased overlay on the next boot. The overlay goes read-only first,
+# so nothing writes over the blob.
+stage_overlay_blob() {
+	local tgz=$1 dev blob mp
+	dev=$(mtd rootfs_data)
+	[ -n "$dev" ] || die "no rootfs_data partition"
+	blob=$WORK/settings.blob
+	printf 'OPENIPC-OVL1%012d' "$(stat -c %s "$tgz")" > "$blob"
+	cat "$tgz" >> "$blob"
+	sync
+	mp=$(awk -v d="$(echo "$dev" | sed 's|/dev/mtd|/dev/mtdblock|')" '$1 == d { print $2; exit }' /proc/mounts)
+	if [ -n "$mp" ] && ! mount -o remount,ro "$mp"; then
+		log "could not make the overlay read-only; staging the clean start anyway"
+	fi
+	flashcp "$blob" "$dev" || die "cannot stage the clean start in rootfs_data"
+}
+
+# firstboot. NAND: the firmware's /init has no reset hook for a UBI root, and
+# the rootfs_data volume is mounted under the running system, so its contents
+# go while it is in use and a forced reboot follows straight away; /init makes
 # the two directories again on the way up and the customizer sets root's
-# password. -x cannot be honoured: a system running on without its overlay's
-# files would write half a set of settings back.
+# password. NOR: an empty settings blob, which /init turns into an erased
+# overlay. -x cannot be honoured: a system running on without its overlay's
+# files would write half a set of settings back (NAND), or on a read-only
+# overlay (NOR).
 reset_overlay() {
-	grep -q '^ubi0:rootfs_data /overlay ubifs ' /proc/mounts ||
-		die "/overlay is not this slot's rootfs_data: nothing to reset"
 	[ -n "$reboot" ] || die "-x: this unit resets its settings only with a reboot straight after"
+	if [ "$FLASH" = nor ]; then
+		mkdir "$WORK" 2>/dev/null || { echo "sysupgrade: already running ($WORK exists)" >&2; exit 1; }
+		: > "$WORK/settings.tgz"
+		stage_overlay_blob "$WORK/settings.tgz"
+	else
+		grep -q '^ubi0:rootfs_data /overlay ubifs ' /proc/mounts ||
+			die "/overlay is not this slot's rootfs_data: nothing to reset"
+		rm -rf /overlay/root /overlay/work
+	fi
 	log "settings reset to the image's, the AR8030 pairing too: bind again afterwards"
-	rm -rf /overlay/root /overlay/work
 	sync
 	log "rebooting"
 	reboot -d 1 -f
 	exit 0
 }
 
+# NOR, OpenIPC: the overlay is both slots' (rootfs_data). Kept, the new slot
+# has this system's settings already; --set-password goes into it live. -n
+# stages a settings blob -- empty, or with the new root password -- see
+# stage_overlay_blob.
+openipc_overlay_nor() {
+	local hash tgz
+	if [ -n "$carry" ]; then
+		[ -n "$password" ] || return 0
+		hash=$(hash_password)
+		sed -i "s|^root:[^:]*:|root:$hash:|" /etc/shadow || die "cannot set the password"
+		sync
+		log "root password set"
+		return 0
+	fi
+	tgz=$WORK/settings.tgz
+	: > "$tgz"
+	if [ -n "$password" ]; then
+		mkdir -p "$WORK/ovl/root/etc"
+		mount_new_rootfs && cp -a "$WORK/rofs/etc/shadow" "$WORK/ovl/root/etc/shadow" ||
+			die "cannot read the new rootfs's /etc/shadow"
+		umount_new_rootfs
+		hash=$(hash_password)
+		sed -i "s|^root:[^:]*:|root:$hash:|" "$WORK/ovl/root/etc/shadow" || die "cannot set the password"
+		tar -C "$WORK/ovl" -cf - ./root | gzip > "$tgz" || die "cannot stage the password"
+	fi
+	stage_overlay_blob "$tgz"
+	log "the new slot starts without this system's settings${password:+ (root password set)}"
+}
+
 # Stock: --set-password through stock's /usrdata/run_dbg.sh hook (see top).
 stock_password() {
-	local num buildtime vol hash
+	local num buildtime vol hash dev
 	[ -n "$password" ] || return 0
-	ubi_vol $UBI_DEV userapp >/dev/null || die "the new slot has no userapp volume"
-	ubiblock --create "$(ubi_vol $UBI_DEV userapp)" && wait_node /dev/ubiblock${UBI_DEV}_0 &&
-		mkdir -p "$WORK/rofs" && mount -t squashfs -o ro /dev/ubiblock${UBI_DEV}_0 "$WORK/rofs" ||
-		die "cannot mount the stock rootfs"
+	mount_new_rootfs || die "cannot mount the stock rootfs"
 	buildtime=$(cat "$WORK/rofs/usr/usrdata/buildtime") || die "the stock rootfs has no buildtime"
-	umount "$WORK/rofs"
-	ubiblock --remove "$(ubi_vol $UBI_DEV userapp)"
+	umount_new_rootfs
 
-	num=$(mtd usr_data)
-	num=${num#/dev/mtd}
-	[ -n "$num" ] || die "no usr_data partition"
-	ubiattach -m "$num" -d $UBI_USRDATA >/dev/null || die "cannot attach usr_data"
-	wait_node /dev/ubi${UBI_USRDATA}_0 || die "usr_data has no volume"
-	vol=$(cat /sys/class/ubi/ubi${UBI_USRDATA}_0/name)
-	mkdir -p "$WORK/usrdata" && mount -t ubifs "ubi$UBI_USRDATA:$vol" "$WORK/usrdata" ||
-		die "cannot mount usr_data"
+	mkdir -p "$WORK/usrdata"
+	dev=$(mtd usr_data)
+	[ -n "$dev" ] || die "no usr_data partition"
+	if [ "$FLASH" = nor ]; then
+		# jffs2, as stock's usrdata_mount.sh has it (and makes it when it
+		# does not mount)
+		if ! mount -t jffs2 "$(echo "$dev" | sed 's|/dev/mtd|/dev/mtdblock|')" "$WORK/usrdata"; then
+			flash_eraseall -j "$dev" >/dev/null &&
+				mount -t jffs2 "$(echo "$dev" | sed 's|/dev/mtd|/dev/mtdblock|')" "$WORK/usrdata" ||
+				die "cannot mount usr_data"
+		fi
+	else
+		num=${dev#/dev/mtd}
+		ubiattach -m "$num" -d $UBI_USRDATA >/dev/null || die "cannot attach usr_data"
+		wait_node /dev/ubi${UBI_USRDATA}_0 || die "usr_data has no volume"
+		vol=$(cat /sys/class/ubi/ubi${UBI_USRDATA}_0/name)
+		mount -t ubifs "ubi$UBI_USRDATA:$vol" "$WORK/usrdata" || die "cannot mount usr_data"
+	fi
 	hash=$(hash_password)
 	printf '%s\n' "$buildtime" > "$WORK/usrdata/buildtime"
 	cat > "$WORK/usrdata/run_dbg.sh" <<EOF
@@ -290,7 +410,7 @@ EOF
 	chmod 755 "$WORK/usrdata/run_dbg.sh"
 	sync
 	umount "$WORK/usrdata"
-	ubidetach -d $UBI_USRDATA
+	[ "$FLASH" = nand ] && ubidetach -d $UBI_USRDATA
 	log "stock root password set (usr_data: run_dbg.sh, buildtime)"
 }
 
@@ -308,6 +428,16 @@ while [ $# -gt 0 ]; do
 	esac
 	shift
 done
+# The P1 SKY's NAND keeps its GPT in gpt0/gpt1, the AIO's NOR in "gpt".
+if [ -n "$(mtd gpt0)" ]; then
+	FLASH=nand
+elif [ -n "$(mtd gpt)" ]; then
+	FLASH=nor
+else
+	echo "sysupgrade: neither gpt0 nor gpt: not a P1 flash layout" >&2
+	exit 1
+fi
+
 if [ -z "$image$url" ]; then
 	[ -z "$carry" ] && reset_overlay
 	print_usage
@@ -327,8 +457,13 @@ fi
 arto check "$image" || die "$image: not a sound ARTO image"
 info=$(arto info "$image")
 # BetaFPV's: P1_SKY up to 2.0.x, HM since 2.1.x; the P1 SKY AIO's say HM too,
-# but are NOR images (flash type 0) with another layout
-echo "$info" | grep -q '^flash type 2,' || die "$image: not a P1 SKY image (not for NAND)"
+# but are NOR images (flash type 0) with another layout. SinYine's F1 TX
+# (NAND) see sinyine_tx.
+if [ "$FLASH" = nand ]; then
+	echo "$info" | grep -q '^flash type 2,' || die "$image: not a P1 SKY (NAND) image -- an AIO one?"
+else
+	echo "$info" | grep -q '^flash type 0,' || die "$image: not a P1 SKY AIO (NOR) image"
+fi
 case "$info" in
 *"customer version OpenIPC,"*) kind=openipc ;;
 *) kind=stock ;;
@@ -357,25 +492,38 @@ else
 	check_shared loader "$(mtd spl0)"
 fi
 check_shared vendor "$(mtd vendor)"
+check_shared rom "$(mtd romcode)"
 
 userapp=$(mtd userapp$target)
-for d in /sys/class/ubi/ubi*/mtd_num; do
-	[ -e "$d" ] && [ "/dev/mtd$(cat "$d")" = "$userapp" ] && die "userapp$target is in use"
-done
+[ -n "$userapp" ] || die "no userapp$target partition"
+if [ "$FLASH" = nand ]; then
+	for d in /sys/class/ubi/ubi*/mtd_num; do
+		[ -e "$d" ] && [ "/dev/mtd$(cat "$d")" = "$userapp" ] && die "userapp$target is in use"
+	done
+else
+	# the root shows as /dev/root in /proc/mounts: by the command line too
+	blk=$(echo "$userapp" | sed 's|/dev/mtd|/dev/mtdblock|')
+	grep -q "^$blk " /proc/mounts || grep -Eq "(^| )root=$blk( |\$)" /proc/cmdline &&
+		die "userapp$target is in use"
+fi
 
 write_raw uboot0 uboot$target
 write_raw kernel0 kernel$target
 write_raw dtb0 dtb$target
-log "writing userapp$target ..."
-arto cat "$image" userapp0 | ubiformat "$userapp" -y -q -f - -S "$(img_len userapp0)" ||
-	die "writing userapp$target failed"
-ubiattach -m "${userapp#/dev/mtd}" -d $UBI_DEV >/dev/null || die "the new userapp$target does not attach"
-wait_node /dev/ubi${UBI_DEV}_0 || die "the new userapp$target has no volume"
+if [ "$FLASH" = nand ]; then
+	log "writing userapp$target ..."
+	arto cat "$image" userapp0 | ubiformat "$userapp" -y -q -f - -S "$(img_len userapp0)" ||
+		die "writing userapp$target failed"
+	ubiattach -m "${userapp#/dev/mtd}" -d $UBI_DEV >/dev/null || die "the new userapp$target does not attach"
+	wait_node /dev/ubi${UBI_DEV}_0 || die "the new userapp$target has no volume"
+else
+	write_raw userapp0 userapp$target
+fi
 
 if [ -n "$(img_len env0)" ]; then
 	write_raw env0 env$target
 	if [ "$kind" = openipc ]; then
-		echo "$(mtd env$target) 0x0 0x8000 0x20000" > "$WORK/env.config"
+		env_line "$(mtd env$target)" > "$WORK/env.config"
 		# fw_printenv and fw_setenv share a lock (/var/lock/fw_printenv.lock):
 		# piped into each other, fw_setenv can take it first and wait for
 		# input that fw_printenv, waiting for the lock, never sends.
@@ -386,17 +534,21 @@ if [ -n "$(img_len env0)" ]; then
 fi
 
 if [ "$kind" = openipc ]; then
-	ubi_vol $UBI_DEV rootfs >/dev/null || die "the new slot has no rootfs volume"
-	openipc_overlay
+	if [ "$FLASH" = nand ]; then
+		ubi_vol $UBI_DEV rootfs >/dev/null || die "the new slot has no rootfs volume"
+		openipc_overlay_nand
+	fi
 else
-	ubi_vol $UBI_DEV userapp >/dev/null || die "the new slot has no userapp volume"
+	[ "$FLASH" = nor ] || ubi_vol $UBI_DEV userapp >/dev/null || die "the new slot has no userapp volume"
 	stock_password
 fi
-ubidetach -d $UBI_DEV
+[ "$FLASH" = nand ] && ubidetach -d $UBI_DEV
 
 openipc-bsel set "$target" >/dev/null || die "cannot switch to slot $target"
 [ "$(bank check_flash)" = "$target" ] || die "the GPT does not read back slot $target"
 log "slot $target ($kind) is active from the next boot"
+# NOR: last, once the switch is done -- -n makes the overlay read-only
+[ "$kind" = openipc ] && [ "$FLASH" = nor ] && openipc_overlay_nor
 cleanup
 sync
 if [ -n "$reboot" ]; then

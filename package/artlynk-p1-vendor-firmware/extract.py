@@ -25,7 +25,9 @@ BINARIES_DIR/artlynk-p1/:
                         booting a board over USB (devices/ar9311_artosyn_artlynk-p1/
                         scripts/ar9311-usbboot.py)
   stock-image           the stock image's path and release name, one per line,
-                        for the OpenIPC image post-image.sh builds in its layout
+                        for the OpenIPC image post-image.sh builds in its layout:
+                        the P1 SKY image, or for ar9311_artosyn_artlynk-p1-aio
+                        the P1 SKY AIO one (argv[5]/[6], below)
 
 Nothing is committed. The stock image is the release the .mk pins (argv[4]):
 $ARTLYNK_P1_VENDOR_IMG if set, else <builder>/cache/vendor-images/
@@ -36,6 +38,17 @@ cache/vendor-images/P1_SKY_v*.img stands in. The image names the release
 (its file name). It has to be a P1 SKY image: header product "P1_SKY" (up to
 2.0.x) or "HM" (2.1.x), on NAND (flash type 2); the P1 SKY AIO's images say
 "HM" too, but are NOR ones (flash type 0, another partition layout).
+
+The P1 SKY AIO (BetaFPV's "Matrix 1S AIO P1 HD VTX", ar9311_artosyn_artlynk-
+p1-aio) is the same board on a SPI-NOR. Its blobs are the SKY image's (the
+same baseband, RF calibration and ISP tuning; its codec firmware is a "lowmem"
+build of the one the wave5 driver here is run with), so they still come from
+the SKY image. Only its update images' layout differs: given the AIO release
+and file id (argv[5], argv[6]), the AIO image is found the same way
+($ARTLYNK_P1_AIO_VENDOR_IMG, cache/vendor-images/<release>.img, BetaFPV's
+Google Drive copy, the newest cache/vendor-images/P1_SKY_AIO_v*.img) and
+stock-image names it instead; without it there is no stock-image, never the
+SKY one (a NAND image for a NOR board).
 
 Best-effort throughout, same contract as ascent-vendor-firmware: a missing
 image or host tool prints a warning and leaves the artifact out; this script
@@ -59,6 +72,7 @@ ARTO_MAGIC = b"OTRA"  # 0x4152544f little-endian
 # header product: P1_SKY up to 2.0.x, HM since 2.1.x (the AIO's too, but NOR)
 SKY_PRODUCTS = (b"P1_SKY", b"HM")
 FLASH_NAND = 2
+FLASH_NOR = 0
 
 # stock rootfs path -> output name
 ROOTFS_FILES = {
@@ -86,8 +100,21 @@ def sky_image(img):
     return None
 
 
-def find_image(binaries_dir, file_id, release):
-    env = os.environ.get("ARTLYNK_P1_VENDOR_IMG")
+def aio_image(img):
+    """None if img is a stock P1 SKY AIO image (NOR), else why not."""
+    with open(img, "rb") as f:
+        hdr = f.read(0x100)
+    if hdr[:4] != ARTO_MAGIC:
+        return "not an ARTO image"
+    product = hdr[0x80:0xc0].split(b"\0")[0]
+    if product != b"HM" or hdr[6] != FLASH_NOR:
+        return f"product {product.decode(errors='replace')!r}, flash type {hdr[6]}: not a P1 SKY AIO image"
+    return None
+
+
+def find_image(binaries_dir, file_id, release, env_name="ARTLYNK_P1_VENDOR_IMG",
+               fallback="P1_SKY_v[0-9]*.img"):
+    env = os.environ.get(env_name)
     if env:
         return Path(env) if Path(env).is_file() else None
     # BINARIES_DIR = <builder>/openipc/output/images
@@ -101,7 +128,7 @@ def find_image(binaries_dir, file_id, release):
         if fetch.is_file() and subprocess.run([str(fetch), str(pinned)], env=env).returncode == 0:
             return pinned
         warn(f"could not fetch {release}")
-    hits = sorted(glob.glob(str(builder / "cache/vendor-images/P1_SKY_v[0-9]*.img")), key=os.path.getmtime)
+    hits = sorted(glob.glob(str(builder / "cache/vendor-images" / fallback)), key=os.path.getmtime)
     if hits:
         warn(f"using {hits[-1]} instead")
         return Path(hits[-1])
@@ -198,8 +225,21 @@ def main():
     host_dir = sys.argv[2] if len(sys.argv) > 2 else None
     file_id = sys.argv[3] if len(sys.argv) > 3 else None
     release = sys.argv[4] if len(sys.argv) > 4 else None
+    aio_file_id = sys.argv[5] if len(sys.argv) > 5 else None
+    aio_release = sys.argv[6] if len(sys.argv) > 6 else None
     out = Path(binaries_dir, "artlynk-p1")
     out.mkdir(parents=True, exist_ok=True)
+    (out / "stock-image").unlink(missing_ok=True)
+
+    if aio_release:
+        aio = find_image(binaries_dir, aio_file_id, aio_release, "ARTLYNK_P1_AIO_VENDOR_IMG",
+                         "P1_SKY_AIO_v[0-9]*.img")
+        why = aio_image(aio) if aio else f"{aio_release}.img not found"
+        if why:
+            warn(f"{why} - no OpenIPC update image for the P1 SKY AIO")
+        else:
+            print(f"artlynk-p1-vendor-firmware: update image layout from {aio}")
+            (out / "stock-image").write_text(f"{aio.resolve()}\n{aio.stem}\n")
 
     img = find_image(binaries_dir, file_id, release)
     if img is None:
@@ -211,7 +251,8 @@ def main():
         warn(f"{img}: {why} - building without AR8030/codec/ISP firmware")
         return 0
     print(f"artlynk-p1-vendor-firmware: using {img}")
-    (out / "stock-image").write_text(f"{img.resolve()}\n{img.stem}\n")
+    if not aio_release:
+        (out / "stock-image").write_text(f"{img.resolve()}\n{img.stem}\n")
 
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)

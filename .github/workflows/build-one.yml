@@ -169,7 +169,7 @@ jobs:
             pipx install ubi_reader
           fi
           # BetaFPV P1 vendor firmware and image packing -- see master.yml.
-          if [ "${NAME}" = ar9311_artosyn_artlynk-p1 ]; then
+          if [ "${NAME}" = ar9311_artosyn_artlynk-p1 ] || [ "${NAME}" = ar9311_artosyn_artlynk-p1-aio ]; then
             pipx install ubi_reader
             sudo apt-get update -qq && sudo apt-get install -y python3-lzo
           fi

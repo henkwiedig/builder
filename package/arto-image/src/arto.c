@@ -9,14 +9,16 @@
  *                          name flash_offset partition_size data_length
  *   arto cat IMAGE NAME    that partition's data on stdout, decompressed; from
  *                          the partition's start to its last segment's end,
- *                          gaps 0xff. NAME "loader" is the loader (SPL) area.
+ *                          gaps 0xff. NAME "loader" is the loader (SPL) area,
+ *                          "rom" the NOR images' romcode (the chip's first
+ *                          64 KiB, the boot ROM's own stage).
  *
  * Layout, little endian (reversed from the stock U-Boot's do_upgrade and the
  * images themselves):
  *
  *   0x000 u32 magic 0x4152544f ("OTRA" in the file)
  *   0x004 u8  header version        0x005 u8  compressed (segments LZO1X)
- *   0x006 u8  flash type (2 = NAND) 0x007 u8  partition status
+ *   0x006 u8  flash type (2 = NAND, 0 = NOR) 0x007 u8  partition status
  *   0x008 u16 header extension size 0x00a u16 hash size (0x20, SHA-256)
  *   0x00c u16 signature size (0x100, RSA-2048)
  *   0x00e u16 signature's real size
@@ -34,6 +36,9 @@
  *   u64 flash offset, u64 size, u32 flags), the segment table (0x20 bytes
  *   each: u64 file offset, u64 flash offset, u64 stored size, u64 size) and
  *   the segment data.
+ *
+ * On NOR (the P1 AIO) the partition offsets count from the GPT's disk,
+ * which starts at 0x90000 behind romcode and the two SPL copies.
  *
  * The signature is not checked here (the keys live in the stock U-Boot); the
  * hash guards the content. Built by package/arto-image.
@@ -381,6 +386,9 @@ static int cmd_parts(struct image *im)
 {
 	unsigned i;
 
+	if (im->rom_size)
+		printf("rom 0 %llu %llu\n", (unsigned long long)im->rom_size,
+		       (unsigned long long)im->rom_size);
 	if (im->loader_size)
 		printf("loader 0 %llu %llu\n", (unsigned long long)im->loader_size,
 		       (unsigned long long)im->loader_size);
@@ -450,6 +458,8 @@ static int cmd_cat(struct image *im, const char *name)
 
 	if (strcmp(name, "loader") == 0)
 		return cat_range(im, im->loader_off, im->loader_size);
+	if (strcmp(name, "rom") == 0)
+		return im->rom_size ? cat_range(im, im->body_off, im->rom_size) : fail("no rom in the image");
 	for (i = 0; i < im->nparts; i++)
 		if (strcmp(im->parts[i].name, name) == 0)
 			p = &im->parts[i];

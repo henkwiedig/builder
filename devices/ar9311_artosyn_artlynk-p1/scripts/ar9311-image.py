@@ -7,8 +7,16 @@ the layout of BetaFPV's stock ones (P1_SKY_*.img, Artosyn "ARTO"):
       --kernel uImage.ar9311 --dtb proxima-9311-air.dtb --userapp rootfs.ubi \\
       --out P1_SKY_v2.1.2_20260817_1c34cf1_OpenIPC_<sha>.img
 
-The stock image gives the header, the loader (the SPL), the partition table
-and the vendor, env and uboot segments, its stored bytes unchanged: the SPL
+The P1 SKY AIO (SPI-NOR) the same way, on its own stock image, with the
+rootfs a plain squashfs (userapp is a raw mtd there, no UBI):
+
+  ar9311-image.py pack --base P1_SKY_AIO_v2.1.2_20260817_1c34cf1.img \\
+      --kernel uImage.ar9311 --dtb artlynk-p1-aio.dtb --userapp rootfs.squashfs \\
+      --out P1_SKY_AIO_v2.1.2_20260817_1c34cf1_OpenIPC_<sha>.img
+
+The stock image gives the header, the rom (NOR only: the boot ROM's stage),
+the loader (the SPL), the partition table and the vendor, env and uboot
+segments, its stored bytes unchanged: the SPL
 and the signed stock U-Boot go on as they are. Of the partition table only
 the flags change: 1 marks a partition the image writes, so it is set for
 those with segments here and cleared for the others (stock 2.0.6+ also
@@ -58,7 +66,8 @@ def parse(data):
     stab = ptab + nparts * PART_ENTRY
     segs = [struct.unpack_from("<QQQQ", data, stab + i * SEG_ENTRY) for i in range(nsegs)]
     return {"hext": hext, "body": body, "rom": rom, "loader": loader, "ptab": ptab,
-            "nparts": nparts, "parts": parts, "segs": segs, "compressed": data[5]}
+            "nparts": nparts, "parts": parts, "segs": segs, "compressed": data[5],
+            "flash": data[6]}
 
 
 def part_of(parts, flash_off):
@@ -76,8 +85,12 @@ def cmd_pack(a):
     kernel = open(a.kernel, "rb").read()
     dtb = open(a.dtb, "rb").read()
     userapp = open(a.userapp, "rb").read()
+    # NAND (flash type 2): userapp is a UBI image; NOR (0): the squashfs itself
+    rootfs = {2: b"UBI#", 0: b"hsqs"}.get(b["flash"])
+    if rootfs is None:
+        sys.exit(f"base: flash type {b['flash']} (P1 SKY: 2, P1 SKY AIO: 0)")
     for name, blob, magic in (("kernel", kernel, b"OTRA"), ("dtb", dtb, b"\xd0\x0d\xfe\xed"),
-                              ("userapp", userapp, b"UBI#")):
+                              ("userapp", userapp, rootfs)):
         if blob[:4] != magic:
             sys.exit(f"--{name}: wrong magic")
     for part, blob in (("kernel0", kernel), ("dtb0", dtb), ("userapp0", userapp)):
@@ -131,10 +144,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pack", help="build an OpenIPC image on a stock one")
-    p.add_argument("--base", required=True, help="stock P1_SKY_*.img")
+    p.add_argument("--base", required=True, help="stock P1_SKY_*.img or P1_SKY_AIO_*.img")
     p.add_argument("--kernel", required=True, help="uImage.ar9311 (OTRA)")
-    p.add_argument("--dtb", required=True, help="proxima-9311-air.dtb")
-    p.add_argument("--userapp", required=True, help="rootfs.ubi")
+    p.add_argument("--dtb", required=True, help="proxima-9311-air.dtb / artlynk-p1-aio.dtb")
+    p.add_argument("--userapp", required=True, help="rootfs.ubi (NAND) / rootfs.squashfs (NOR)")
     p.add_argument("--out", required=True)
     p.set_defaults(fn=cmd_pack)
     a = ap.parse_args()

@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * BetaFPV P1 SKY AIO (ar9311_artosyn_artlynk-p1-aio): the P1 SKY board with
+ * a SPI-NOR in place of the SPI-NAND. Stock's AIO dtb differs from the SKY's
+ * in nothing else (flash node, command line), so this is ml-kernel's P1 SKY
+ * air DTS with the flash replaced. Built by Buildroot from
+ * BR2_LINUX_KERNEL_CUSTOM_DTS_PATH, which copies it next to the artosyn/
+ * directory ml-kernel's DTS is installed in.
+ */
+#include "artosyn/proxima-9311-air.dts"
+
+/ {
+	chosen {
+		/*
+		 * Replaced by post-image.sh, which needs the node. The stock SPL
+		 * rewrites the number after "mtdblock" in place to the active
+		 * slot's userapp (16 or 17, numbered as below) and appends its own
+		 * mtdparts= (named "artosyn_qspi", which this kernel's spi-nor
+		 * does not match, so the partitions below stand) and part_info=.
+		 */
+		bootargs = "";
+	};
+};
+
+&qspi {
+	/*
+	 * A node of another name: redefined as flash@0, dtc would merge the
+	 * NAND's partition nodes back in by unit address and keep their order.
+	 */
+	/delete-node/ flash@0;
+
+	nor-flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		/* stock's AIO dtb */
+		spi-max-frequency = <100000000>;
+
+		/*
+		 * The stock layout. romcode (the boot ROM's own stage), the two
+		 * SPL copies and the GPT the SPL reads come first; the GPT's
+		 * disk starts at "gpt" (0x90000), and update images (ARTO) give
+		 * the partitions' offsets on that disk. The GPT lists the rest in
+		 * this order, which is the order the SPL's mtdparts= and its
+		 * mtdblock number count in (mtd0 being the whole chip,
+		 * CONFIG_MTD_PARTITIONED_MASTER): userapp0 is mtd16, userapp1
+		 * mtd17. The GPT's backup copy sits in the chip's last 33
+		 * sectors (openipc-bsel reaches it through mtd0).
+		 *
+		 * rootfs_data, OpenIPC's jffs2 overlay, is not stock's: it takes
+		 * what stock leaves unused behind userapp1, up to the last
+		 * 64 KiB of a 32 MiB chip, which holds the GPT's backup. Last,
+		 * so it shifts no stock partition's number.
+		 */
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0       { label = "romcode";     reg = <0x0000000 0x010000>; };
+			partition@10000   { label = "spl0";        reg = <0x0010000 0x040000>; };
+			partition@50000   { label = "spl1";        reg = <0x0050000 0x040000>; };
+			partition@90000   { label = "gpt";         reg = <0x0090000 0x010000>; };
+			partition@a0000   { label = "vendor";      reg = <0x00a0000 0x060000>; };
+			partition@100000  { label = "factory";     reg = <0x0100000 0x080000>; };
+			partition@180000  { label = "usr_data";    reg = <0x0180000 0x080000>; };
+			partition@200000  { label = "env0";        reg = <0x0200000 0x040000>; };
+			partition@240000  { label = "env1";        reg = <0x0240000 0x040000>; };
+			partition@280000  { label = "uboot0";      reg = <0x0280000 0x0a0000>; };
+			partition@320000  { label = "uboot1";      reg = <0x0320000 0x0a0000>; };
+			partition@3c0000  { label = "kernel0";     reg = <0x03c0000 0x3a0000>; };
+			partition@760000  { label = "kernel1";     reg = <0x0760000 0x3a0000>; };
+			partition@b00000  { label = "dtb0";        reg = <0x0b00000 0x040000>; };
+			partition@b40000  { label = "dtb1";        reg = <0x0b40000 0x040000>; };
+			partition@b80000  { label = "userapp0";    reg = <0x0b80000 0x830000>; };
+			partition@13b0000 { label = "userapp1";    reg = <0x13b0000 0x830000>; };
+			partition@1be0000 { label = "rootfs_data"; reg = <0x1be0000 0x410000>; };
+		};
+	};
+};

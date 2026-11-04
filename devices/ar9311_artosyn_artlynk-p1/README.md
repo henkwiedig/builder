@@ -3,6 +3,10 @@
 Air unit: quad Cortex-A53, 256 MiB DDR, 128 MiB SPI-NAND, AR8030 baseband on
 SDIO (mmc0, reset GPIO23), NT99235 or SC231AI camera, dwc2 USB, no Ethernet PHY.
 
+The same directory builds `ar9311_artosyn_artlynk-p1-aio`, the P1 SKY AIO
+(BetaFPV's Matrix 1S AIO P1 HD VTX): this board on a SPI-NOR. See
+"P1 SKY AIO" below.
+
 ## What the build produces
 
 | | |
@@ -131,6 +135,44 @@ reset after the update, then bind again.
 Back to SinYine's firmware: `sysupgrade --image=/tmp/SinYine_F1_TX_<date>_V<x>.bin
 --set-password=PASS` on the unit (the stock image's SDK-release product and
 its air-unit dtb identify it; the installed SPL stays).
+
+## P1 SKY AIO (`ar9311_artosyn_artlynk-p1-aio`)
+
+BetaFPV's `P1_SKY_AIO_v2.1.2_20260817_1c34cf1.img` shows the same board as
+the P1 SKY with a SPI-NOR in place of the SPI-NAND: its dtb differs from the
+SKY's only in the flash node and command line; baseband firmware, RF
+calibration, ISP tuning and the vendor (DDR) partition are the SKY's (the
+codec firmware is a "lowmem" build; this target keeps the SKY's, which the
+wave5 driver is run with). romcode, SPL and U-Boot are its own. So the AIO is
+a second defconfig in this directory, sharing everything; what the NOR
+changes is keyed to it:
+
+| | P1 SKY (NAND) | P1 SKY AIO (NOR) |
+|---|---|---|
+| Layout | gpt0/gpt1 partitions, slots of 6 MiB kernel, 45 MiB userapp | romcode, spl0/spl1, `gpt` at 0x90000 (the GPT's disk starts there; update images count offsets from it), backup GPT in the chip's last 33 sectors; slots of 3.6 MiB kernel, 8.2 MiB userapp (`board/ar9311/artlynk-p1-aio.dts`) |
+| Rootfs | UBIFS in a UBI userapp, per-slot `rootfs_data` volume | squashfs written raw to userapp (`rootfs.squashfs`, post-image.sh from `rootfs.tar`); one jffs2 `rootfs_data` for both slots, in what stock leaves unused behind userapp1 (4 MiB) |
+| Slot on the command line | SPL rewrites `ubi.mtd=` (17/18) | SPL rewrites `root=/dev/mtdblockN` (16/17); it also appends its own `mtdparts=artosyn_qspi:...`, which mainline's spi-nor (named `spi0.0`) does not match, so the dtb's partitions stand, numbered as the SPL counts |
+| Kernel | ml-kernel's config + `openipc.config` | the same + `board/ar9311/artlynk-p1-aio.config`, which trims it to fit the slot (Image 12.7 -> 7.4 MB, LZ4 3.62 MB of the slot's 3.80 MB; `CONFIG_RELOCATABLE` stays, the SPL loads at 0x200a0000) |
+| Update image | `P1_SKY_<release>_OpenIPC_<sha>.img` | `P1_SKY_AIO_<release>_OpenIPC_<sha>.img`, on the AIO stock image (`BR2_PACKAGE_ARTLYNK_P1_VENDOR_FIRMWARE_AIO`, Drive copy from BetaFPV's "Firmware for Matrix 1S AIO P1 HD VTX") |
+
+`sysupgrade`, `S01fwenv` and `openipc-bsel` tell the flashes apart by the
+partitions (`gpt` vs `gpt0`); `sysupgrade` refuses an image for the other
+flash. On the AIO the overlay is shared, so an OpenIPC upgrade keeps every
+setting, as on any OpenIPC NOR camera; `-n` stages an empty settings blob
+(`OPENIPC-OVL1`) that `/init` turns into an erased overlay on the first boot.
+
+Install: the stock goggles' air unit update, as on the SKY (image named as
+BetaFPV's, `P1_SKY_AIO_*`, on the goggles' card). There is no RAM boot or USB
+flasher for it: `ar9311-usbboot.py` patches the NAND SPL, `ar9311-usbburn.py`
+speaks the NAND U-Boot.
+
+NOT hardware-tested -- no AIO unit has run any of it. Open, for the first
+unit (stock shell over serial): `cat /proc/mtd` and the boot log's
+`mtdparts=` (chip size -- 32 MiB assumed, and the GPT's disk ending at the
+chip's end, which `openipc-bsel set` checks and refuses otherwise; partition
+order), whether the region behind userapp1 is really empty, the SPI-NOR on
+mainline `spi-nor` through `spi-ar9301` (only ever run with the SPI-NAND), and
+whether the goggles' update writes the AIO image.
 
 ## Status
 

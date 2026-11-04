@@ -1,12 +1,17 @@
 #!/bin/sh
 #
-# BetaFPV P1 SKY (Artosyn AR9311) -- first-boot settings
+# BetaFPV P1 SKY and P1 SKY AIO (Artosyn AR9311) -- first-boot settings
 #
 
 #
-# Set custom upgrade url
+# Set custom upgrade url: the AIO (SPI-NOR) keeps its GPT in "gpt", the SKY
+# (SPI-NAND) in gpt0/gpt1
 #
-fw_setenv upgrade 'https://github.com/OpenIPC/builder/releases/download/latest/ar9311_artosyn_artlynk-p1-nand.tgz'
+if grep -q '"gpt"' /proc/mtd; then
+	fw_setenv upgrade 'https://github.com/OpenIPC/builder/releases/download/latest/ar9311_artosyn_artlynk-p1-aio-nor.tgz'
+else
+	fw_setenv upgrade 'https://github.com/OpenIPC/builder/releases/download/latest/ar9311_artosyn_artlynk-p1-nand.tgz'
+fi
 
 #
 # No wlandev: the downlink is the AR8030 baseband on SDIO, driven by

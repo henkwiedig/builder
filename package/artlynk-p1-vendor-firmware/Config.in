@@ -19,3 +19,14 @@ config BR2_PACKAGE_ARTLYNK_P1_VENDOR_FIRMWARE
 	  BetaFPV's copy from Google Drive (file id in the .mk). See
 	  extract.py for host prerequisites. Missing pieces are skipped
 	  with a warning, never a build failure.
+
+config BR2_PACKAGE_ARTLYNK_P1_VENDOR_FIRMWARE_AIO
+	bool "P1 SKY AIO (SPI-NOR) update image layout"
+	depends on BR2_PACKAGE_ARTLYNK_P1_VENDOR_FIRMWARE
+	help
+	  The board is the P1 SKY AIO (BetaFPV's Matrix 1S AIO P1 HD
+	  VTX): the same blobs, from the P1 SKY image, but the OpenIPC
+	  update image is built in the layout of BetaFPV's stock
+	  P1_SKY_AIO_*.img (SPI-NOR: romcode, SPL, its own U-Boot), which
+	  is fetched the same way (file id and release in the .mk).
+	  Enabled by ar9311_artosyn_artlynk-p1-aio's defconfig.

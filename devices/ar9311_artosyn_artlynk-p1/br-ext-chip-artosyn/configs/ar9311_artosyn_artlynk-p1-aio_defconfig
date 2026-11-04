@@ -1,0 +1,150 @@
+# BetaFPV P1 SKY AIO (BetaFPV's "Matrix 1S AIO P1 HD VTX"), Artosyn PROXIMA
+# 9311 (AR9311): the P1 SKY board with a SPI-NOR (32 MiB, by the stock
+# layout) in place of its 128 MiB SPI-NAND. Everything but the flash is
+# ar9311_artosyn_artlynk-p1 (same device directory, same overlay); stock's
+# AIO dtb differs from the SKY's only in the flash node.
+#
+# What the NOR changes, all keyed to this defconfig:
+# - the rootfs is a squashfs written raw to userapp0/1 (8 MiB each), the
+#   overlay one jffs2 partition behind userapp1 (rootfs_data, 4 MiB) shared
+#   by both slots: board/ar9311/artlynk-p1-aio.dts, post-image.sh
+# - the kernel slots are 0x3a0000 bytes: board/ar9311/artlynk-p1-aio.config
+#   trims the kernel to fit
+# - the update image is built in the layout of BetaFPV's stock
+#   P1_SKY_AIO_*.img (romcode, NOR SPL and U-Boot):
+#   BR2_PACKAGE_ARTLYNK_P1_VENDOR_FIRMWARE_AIO
+# - sysupgrade, S01fwenv and openipc-bsel tell NOR from NAND by the
+#   partitions: "gpt" here, gpt0/gpt1 on the SKY
+# There is no RAM boot (ar9311-usbboot.py patches the NAND SPL) and no USB
+# flasher (ar9311-usbburn.py) for it; it installs through the stock goggles'
+# air unit update, as the SKY can.
+#
+# Quad Cortex-A53, 256 MiB DDR, AR8030 baseband on SDIO (mmc0@01b00000, reset
+# on GPIO23), dwc2 USB, NT99235 or SC231AI camera, no PHY.
+#
+# Kernel: mainline 6.18.36 + MissingLynk's open Proxima-9311 BSP
+# (package/ml-kernel, applied by general/linux/linux-ext-ml-kernel.mk; board
+# "betafpv-vr04-air" = P1_SKY). Artosyn has published no kernel source.
+#
+# Userland: the hi3516cv6xx_artosyn_caddx-ascent-lite (Ascent) set, minus what is
+# HiSilicon-only (hisilicon-opensdk/osdrv). waybeam and msposd build their
+# V4L2 (ar9311) and forward-only (headless) targets here: the camera and the
+# wave5 codec are V4L2 devices on this kernel.
+
+# OpenIPC
+BR2_OPENIPC_SOC_VENDOR="artosyn"
+BR2_OPENIPC_SOC_MODEL="ar9311"
+BR2_OPENIPC_SOC_FAMILY="ar9311"
+# The variant names the transport, as wfbng, rubyfpv and apfpv do: the Artosyn
+# AR8030 baseband (same as hi3516cv6xx_artosyn_caddx-ascent-lite). It only
+# feeds the image name, the excludes filename (ar9311_artosyn.list) and
+# os-release BUILD_OPTION/BUILD_PLATFORM.
+BR2_OPENIPC_VARIANT="artosyn"
+BR2_OPENIPC_FLASH_SIZE="32"
+
+# Architecture
+BR2_aarch64=y
+BR2_cortex_a53=y
+
+# Toolchain: built by Buildroot. There is no OpenIPC toolchain tarball for
+# artosyn-ar9311, and the only aarch64 one (hi3519dv500) targets Cortex-A55.
+BR2_TOOLCHAIN_BUILDROOT=y
+BR2_TOOLCHAIN_BUILDROOT_VENDOR="openipc"
+BR2_TOOLCHAIN_BUILDROOT_MUSL=y
+BR2_KERNEL_HEADERS_6_6=y
+BR2_TOOLCHAIN_BUILDROOT_CXX=y
+BR2_GCC_VERSION_13_X=y
+
+# Kernel
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_CUSTOM_TARBALL=y
+BR2_LINUX_KERNEL_CUSTOM_TARBALL_LOCATION="https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.36.tar.xz"
+# arch/arm64/configs/ml_defconfig, written by linux-ext-ml-kernel.mk from
+# ml-kernel's fragments for the board; board/ar9311/openipc.config adds what
+# the OpenIPC userland needs on top.
+BR2_LINUX_KERNEL_USE_DEFCONFIG=y
+BR2_LINUX_KERNEL_DEFCONFIG="ml"
+# artlynk-p1-aio.config: the NOR, and the trim that fits the kernel slot.
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(EXTERNAL_VENDOR)/board/$(OPENIPC_SOC_FAMILY)/openipc.config $(EXTERNAL_VENDOR)/board/$(OPENIPC_SOC_FAMILY)/artlynk-p1-aio.config"
+BR2_LINUX_KERNEL_IMAGE=y
+BR2_LINUX_KERNEL_DTS_SUPPORT=y
+# ml-kernel's P1 SKY air DTS with the flash replaced (it includes it).
+BR2_LINUX_KERNEL_CUSTOM_DTS_PATH="$(EXTERNAL_VENDOR)/board/$(OPENIPC_SOC_FAMILY)/artlynk-p1-aio.dts"
+BR2_PACKAGE_ML_KERNEL=y
+BR2_PACKAGE_ML_KERNEL_BOARD="betafpv-vr04-air"
+BR2_PACKAGE_ML_KERNEL_MODULES=y
+BR2_PACKAGE_ML_KERNEL_MODULES_PRUNE=y
+# post-image.sh packs the Image into the stock OTRA + LZ4 uImage container
+# the stock U-Boot/SPL boot (see that script); ml-kernel pulls in host-lz4.
+BR2_ROOTFS_POST_IMAGE_SCRIPT="$(EXTERNAL_VENDOR)/board/$(OPENIPC_SOC_FAMILY)/post-image.sh"
+
+# Stock-image blobs: the P1 RF config (power/PA calibration, for the
+# generated p1_ascent_air.json, installed as ar8030/ar8030.json by the ar8030
+# package), Wave521C codec firmware, NT99235 and SC231AI ISP tuning, and the
+# SPL/U-Boot/DDR firmware used to USB-boot a board.
+BR2_PACKAGE_ARTLYNK_P1_VENDOR_FIRMWARE=y
+BR2_PACKAGE_ARTLYNK_P1_VENDOR_FIRMWARE_AIO=y
+
+# Filesystem
+BR2_PACKAGE_BUSYBOX_CONFIG="$(BR2_EXTERNAL)/package/busybox/busybox.config"
+BR2_PACKAGE_EXFATPROGS=y
+BR2_PACKAGE_UBOOT_TOOLS=y
+# BR2_PACKAGE_IFUPDOWN_SCRIPTS is not set
+# rootfs.squashfs for userapp0/1 is made by post-image.sh from Buildroot's
+# rootfs.tar (host-squashfs's sqfstar). BR2_TARGET_ROOTFS_SQUASHFS stays off:
+# firmware's repack then wants a uImage of at most 2 MiB.
+BR2_PACKAGE_HOST_SQUASHFS=y
+
+# Packages (the Ascent set, see header)
+BR2_PACKAGE_AR8030=y
+BR2_PACKAGE_AR8030_FIRMWARE=y
+# The baseband runs the Ascent air firmware, not the stock P1 one: the P1
+# firmware (2026-03) uses an older MAC frame header and cannot link with
+# Ascent ground units. The Ascent image runs on the P1 radio unchanged
+# (see devices/ar9311_artosyn_artlynk-p1/README.md).
+BR2_PACKAGE_AR8030_FIRMWARE_FETCH_SCRIPT="scripts/fetch-ascent-ar8030-firmware.py"
+BR2_PACKAGE_AR8030_FIRMWARE_FETCH_DEPENDENCY="ascent-vendor-firmware artlynk-p1-vendor-firmware"
+BR2_PACKAGE_ASCENT_VENDOR_FIRMWARE=y
+BR2_PACKAGE_AR8030_PAIR_TOOL=y
+# BR2_PACKAGE_AR8030_USB_LOADER is not set
+BR2_PACKAGE_AR8030_TOOLS=y
+BR2_PACKAGE_AR8030_TUNTAP=y
+BR2_PACKAGE_AR8030_TRANSPORT_TX=y
+# Video: waybeam's ar9311 backend (NT99235 or SC231AI V4L2 camera -> wave5 H.265 ->
+# frame-shm://venc_frames, which ar8030-transport-tx sends over the link),
+# pinned in package/waybeam/waybeam.mk.
+BR2_PACKAGE_WAYBEAM=y
+BR2_PACKAGE_WAYBEAM_BACKEND_AR9311=y
+BR2_PACKAGE_WAYBEAM_JSON_CLI=y
+# OSD: msposd's headless target reads MSP DisplayPort from the flight
+# controller (UART /dev/ttyS1) and forwards it to the ground, which draws it.
+# package/msposd maps ar9311 to it; P1 SoC temperature for -t is a patch in
+# general/package/all-patches/msposd. Started by S99msposd, configured via
+# /etc/default/msposd.
+BR2_PACKAGE_MSPOSD=y
+BR2_PACKAGE_DROPBEAR_OPENIPC=y
+BR2_PACKAGE_DROPBEAR_OPENIPC_DISABLE_REVERSEDNS=y
+# Out-of-tree exFAT driver: does not build on 6.18, which has exFAT in-kernel.
+# BR2_PACKAGE_EXFAT_OPENIPC is not set
+BR2_PACKAGE_IPCTOOL=y
+BR2_PACKAGE_JSONFILTER=y
+BR2_PACKAGE_LIBCURL_OPENIPC=y
+BR2_PACKAGE_LIBCURL_OPENIPC_CURL=y
+# BR2_PACKAGE_LIBCURL_OPENIPC_PROXY_SUPPORT is not set
+# BR2_PACKAGE_LIBCURL_OPENIPC_COOKIES_SUPPORT is not set
+# BR2_PACKAGE_LIBCURL_OPENIPC_EXTRA_PROTOCOLS_FEATURES is not set
+BR2_PACKAGE_MBEDTLS_OPENIPC=y
+# BR2_PACKAGE_MAJESTIC is not set
+# BR2_PACKAGE_MAJESTIC_FONTS is not set
+# BR2_PACKAGE_MAJESTIC_WEBUI is not set
+BR2_PACKAGE_VTUND_OPENIPC=y
+BR2_PACKAGE_YAML_CLI=y
+# A/B slot switch: the active bit of each slot pair in the GPT (in gpt0 or
+# gpt1), which the stock SPL boots from. See package/openipc-bsel/Config.in.
+BR2_PACKAGE_OPENIPC_BSEL=y
+# /usr/sbin/arto reads the update images /usr/sbin/sysupgrade flashes
+# (BetaFPV's stock P1_SKY_*.img and the OpenIPC ones in that layout).
+BR2_PACKAGE_ARTO_IMAGE=y
+BR2_PACKAGE_MTD=y
+BR2_PACKAGE_MTD_FLASH_ERASE=y
+BR2_PACKAGE_SOCAT=y

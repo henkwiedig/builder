@@ -1,8 +1,8 @@
 /*
  * openipc-bsel - A/B bank selector for the Caddx Ascent Lite+ (hi3516cv6xx)
- * and the BetaFPV P1 (Artosyn PROXIMA 9311). Two record formats, picked by
- * the partition the board has: "sel" (BSEL record, below) or "gpt0" (GPT
- * active bit, see "GPT backend" further down).
+ * and the BetaFPV P1 and P1 AIO (Artosyn PROXIMA 9311). Two record formats,
+ * picked by the partition the board has: "sel" (BSEL record, below) or
+ * "gpt0"/"gpt" (GPT active bit, see "GPT backend" further down).
  *
  * The stock bootloader's "fpvboot" u-boot command picks which of two banks
  * (kernel0/rootfs0 vs kernel1/rootfs1, exposed to Linux as fpvbsel=0/1) to
@@ -24,20 +24,22 @@
  * Usage matches the stock tool: openipc-bsel {check_flash|check_cmdline|set 0|set 1}
  *   check_flash    - read the bank recorded in the "sel" partition, print it
  *   check_cmdline  - read fpvbsel=N from /proc/cmdline, print it (P1: the
- *                    bank of the userapp partition ubi.mtd= names)
+ *                    bank of the userapp partition ubi.mtd= or, on the
+ *                    NOR P1 AIO, root=/dev/mtdblockN names)
  *   set 0|1        - erase and rewrite every good eraseblock of "sel" with
  *                    the record for the given bank
  *   switch         - set the other bank
  * All print the result to stdout; check_flash/check_cmdline exit with
  * the bank number (0/1) as the process exit status, or 1 if it could not be
  * determined; set exits 0 on success, 1 on failure. -f <file> -g <file>
- * (first) work on gpt0 and gpt1 images instead of the partitions, e.g. dumps.
+ * (first) work on gpt0 and gpt1 images instead of the partitions, e.g. dumps;
+ * -F <file> on an image of a whole NOR chip (P1 AIO layout).
  *
  * Built by the "openipc-bsel" Buildroot package (../openipc-bsel.mk) --
- * not device-specific in itself (it looks for an MTD partition named "sel"
- * or "gpt0" and speaks that partition's format); enabled by
- * hi3516cv6xx_artosyn_caddx-ascent-lite's and ar9311_artosyn_artlynk-p1's
- * defconfigs.
+ * not device-specific in itself (it looks for an MTD partition named "sel",
+ * "gpt0" or "gpt" and speaks that partition's format); enabled by
+ * hi3516cv6xx_artosyn_caddx-ascent-lite's, ar9311_artosyn_artlynk-p1's and
+ * ar9311_artosyn_artlynk-p1-aio's defconfigs.
  */
 
 #include <ctype.h>
@@ -266,25 +268,36 @@ static int bsel_update(const char *mtddev, int bank_new)
 }
 
 /*
- * GPT backend (BetaFPV P1 / Artosyn PROXIMA 9311). The NAND's partition
- * table is a GPT (512-byte sectors) kept in one of two partitions: "gpt0"
- * holds it as a primary GPT (my_lba 1), "gpt1" as a backup GPT (my_lba the
- * last sector, the entries 32 sectors before it), both with the header at
- * sector 1 and the 128 entries of 128 bytes from sector 2 of their partition.
- * The stock U-Boot's USB upgrade writes the table into the partition that
- * does not hold it, then erases the other, so one is valid at a time; the SPL
- * boots from either.
+ * GPT backend (BetaFPV P1 and P1 AIO / Artosyn PROXIMA 9311). The partition
+ * table is a GPT (512-byte sectors) kept in one of two copies.
+ *
+ * NAND (P1): "gpt0" holds it as a primary GPT (my_lba 1), "gpt1" as a backup
+ * GPT (my_lba the last sector, the entries 32 sectors before it), both with
+ * the header at sector 1 and the 128 entries of 128 bytes from sector 2 of
+ * their partition.
+ *
+ * NOR (P1 AIO): the GPT's disk starts at the "gpt" partition, 0x90000, after
+ * the boot ROM's romcode and the two SPL copies, which the GPT does not list.
+ * The primary copy is LBA 0-33 of that disk, the start of "gpt"; the backup is
+ * where a GPT keeps it, in the chip's last 33 sectors (the entries, then the
+ * header in the very last sector), which the SPL finds from the chip's size.
+ * Linux reaches it through the whole-chip mtd (CONFIG_MTD_PARTITIONED_MASTER).
+ *
+ * The stock U-Boot's USB upgrade writes the table into the copy that does not
+ * hold it, then erases the other, so one is valid at a time; the SPL boots
+ * from either.
  *
  * Five partitions come in pairs -- env, uboot, kernel, dtb, userapp, suffixed
  * 0 and 1 -- and the stock SPL boots the member of each pair whose entry has
  * attribute bit 47 set. The singletons (vendor, factory, usr_data, usr_log)
  * always have it set and are left alone. The SPL also points the kernel at the
- * active userapp by rewriting the command line's ubi.mtd=, which is how
- * check_cmdline tells the running bank.
+ * active userapp by rewriting the command line in place -- ubi.mtd= on NAND,
+ * root=/dev/mtdblockN on NOR -- which is how check_cmdline tells the running
+ * bank.
  *
- * set does as the upgrade does: the new table goes into the other partition,
- * in that partition's form, is read back, and only then is the old one
- * erased, so a power cut leaves the old table or the new one, never none.
+ * set does as the upgrade does: the new table goes into the other copy, in
+ * that copy's form, is read back, and only then is the old one erased, so a
+ * power cut leaves the old table or the new one, never none.
  *
  * gpt0 also needs its protective MBR in sector 0. The SPL boots without it,
  * but stock's own updater (libar_gpt, the goggles' "update air unit" OTA)
@@ -294,6 +307,11 @@ static int bsel_update(const char *mtddev, int bank_new)
  */
 #define GPT_SECTOR 512
 #define GPT_ACTIVE (1ULL << 47)
+/* What the NOR SPL reads: 128 entries of 128 bytes, and before them the
+ * protective MBR and the header (primary) or after them the header (backup). */
+#define GPT_ENTRIES_LEN 0x4000
+#define GPT_CANON (2 * GPT_SECTOR + GPT_ENTRIES_LEN)
+#define NOR_GPT_DISK 0x90000
 
 static const char *const gpt_pairs[] = { "env", "uboot", "kernel", "dtb", "userapp" };
 #define GPT_NPAIRS (sizeof(gpt_pairs) / sizeof(gpt_pairs[0]))
@@ -509,32 +527,112 @@ static int find_mtd_by_name(const char *name)
 	return mtdnum;
 }
 
-/* gpt0/gpt1: the partition (or an image file given with -f/-g) and what it holds. */
+/* The whole chip: the largest mtd (the partitioned master), or -1. */
+static int find_mtd_master(void)
+{
+	FILE *fp;
+	char line[256];
+	unsigned long long best = 0;
+	int mtdnum = -1;
+
+	fp = fopen("/proc/mtd", "r");
+	if (!fp)
+		return -1;
+	while (fgets(line, sizeof(line), fp)) {
+		unsigned long long size;
+		int num;
+
+		if (sscanf(line, "mtd%d: %llx", &num, &size) == 2 && size > best) {
+			best = size;
+			mtdnum = num;
+		}
+	}
+	fclose(fp);
+	return mtdnum;
+}
+
+/*
+ * One copy of the table: where it lives (an mtd, or a file standing in for
+ * one) and what it holds. raw is the region as read, whole eraseblocks; buf
+ * is the copy in the form gpt_parse() takes (sector 0 MBR, header at sector
+ * 1, entries from sector 2) -- the region itself, except for the NOR backup,
+ * whose entries and header sit at the region's end.
+ */
 struct gpt_copy {
 	char path[256];
 	int is_file;
+	int tail;           /* NOR backup: entries, then the header, at the region's end */
+	off_t off;          /* region start in path */
+	size_t rlen;        /* region length */
+	size_t elen;        /* what erasing the copy erases, from off */
+	uint32_t erasesize, writesize;
+	unsigned char *raw;
 	unsigned char *buf;
-	ssize_t len;
-	struct mtd_info_user info;
+	ssize_t len;        /* buf's length */
 	struct gpt g;
 	int valid;
 };
 
-/* Image files instead of the partitions (-f gpt0, -g gpt1), for dumps and tests. */
+/* -f/-g: gpt0/gpt1 image files (NAND form); -F: a whole NOR chip image. */
 static const char *gpt_image[2];
+static const char *nor_image;
 
-/* Reads copy n's first eraseblock (or its image file); valid if it holds a sound GPT. */
-static int gpt_load(int n, struct gpt_copy *c)
+/* NOR when the board has "gpt" (or -F names a chip image), NAND for gpt0/gpt1. */
+static int gpt_is_nor(void)
 {
-	int fd;
+	if (nor_image)
+		return 1;
+	if (gpt_image[0] || gpt_image[1])
+		return 0;
+	return find_mtd_by_name("gpt0") < 0 && find_mtd_by_name("gpt") >= 0;
+}
 
-	memset(c, 0, sizeof(*c));
-	if (gpt_image[n]) {
-		snprintf(c->path, sizeof(c->path), "%s", gpt_image[n]);
+static size_t round_up(size_t n, size_t to)
+{
+	return (n + to - 1) / to * to;
+}
+
+/* Where copy n lives: path, region, erase geometry. */
+static int gpt_locate(int n, struct gpt_copy *c)
+{
+	struct mtd_info_user info;
+	int nor = gpt_is_nor(), mtdnum, fd;
+	off_t size;
+
+	if (gpt_image[n] || nor_image) {
+		snprintf(c->path, sizeof(c->path), "%s", nor_image ? nor_image : gpt_image[n]);
 		c->is_file = 1;
+		fd = open(c->path, O_RDONLY);
+		size = fd < 0 ? -1 : lseek(fd, 0, SEEK_END);
+		if (fd >= 0)
+			close(fd);
+		if (size <= 0) {
+			fprintf(stderr, "openipc-bsel: cannot read %s\n", c->path);
+			return -1;
+		}
+		if (!nor) {
+			if (size > 16 << 20)
+				return -1;
+			c->rlen = c->elen = size;
+			c->erasesize = c->writesize = size;
+			return 0;
+		}
+		/* a chip image: 4 KiB sectors, as the kernel erases this NOR */
+		c->erasesize = c->writesize = 0x1000;
+		c->rlen = c->elen = round_up(n ? GPT_CANON - GPT_SECTOR : GPT_CANON, c->erasesize);
+		c->off = n ? size - (off_t)c->rlen : NOR_GPT_DISK;
+		c->tail = n;
+		return size < NOR_GPT_DISK + 2 * (off_t)c->rlen ? -1 : 0;
+	}
+
+	if (nor) {
+		mtdnum = n ? find_mtd_master() : find_mtd_by_name("gpt");
+		if (mtdnum < 0) {
+			fprintf(stderr, "openipc-bsel: no %s in /proc/mtd\n", n ? "whole-chip mtd" : "\"gpt\" partition");
+			return -1;
+		}
 	} else {
 		char name[8];
-		int mtdnum;
 
 		snprintf(name, sizeof(name), "gpt%d", n);
 		mtdnum = find_mtd_by_name(name);
@@ -542,39 +640,92 @@ static int gpt_load(int n, struct gpt_copy *c)
 			fprintf(stderr, "openipc-bsel: no %s partition in /proc/mtd\n", name);
 			return -1;
 		}
-		snprintf(c->path, sizeof(c->path), "/dev/mtd%d", mtdnum);
 	}
+	snprintf(c->path, sizeof(c->path), "/dev/mtd%d", mtdnum);
 	fd = open(c->path, O_RDONLY);
 	if (fd < 0) {
 		fprintf(stderr, "openipc-bsel: cannot open %s\n", c->path);
 		return -1;
 	}
-	if (c->is_file) {
-		off_t size = lseek(fd, 0, SEEK_END);
-
-		if (size > 0 && size <= 16 << 20 && (c->buf = malloc(size)) &&
-		    pread(fd, c->buf, size, 0) == size)
-			c->len = size;
-	} else {
-		long long start = 0;
-
-		if (ioctl(fd, MEMGETINFO, &c->info) != 0)
-			fprintf(stderr, "openipc-bsel: MEMGETINFO failed on %s\n", c->path);
-		else if (ioctl(fd, MEMGETBADBLOCK, &start) != 0)
-			fprintf(stderr, "openipc-bsel: %s: first eraseblock is bad\n", c->path);
-		else if ((c->buf = malloc(c->info.erasesize)) &&
-			 pread(fd, c->buf, c->info.erasesize, 0) == (ssize_t)c->info.erasesize)
-			c->len = c->info.erasesize;
-	}
-	close(fd);
-	if (c->len <= 0) {
-		fprintf(stderr, "openipc-bsel: cannot read %s\n", c->path);
-		free(c->buf);
-		c->buf = NULL;
+	if (ioctl(fd, MEMGETINFO, &info) != 0) {
+		fprintf(stderr, "openipc-bsel: MEMGETINFO failed on %s\n", c->path);
+		close(fd);
 		return -1;
 	}
-	c->valid = gpt_parse(c->buf, c->len, &c->g) == 0;
+	close(fd);
+	c->erasesize = info.erasesize;
+	/* NOR programs bytes; write it in sectors, skipping erased ones */
+	c->writesize = info.writesize > 1 ? info.writesize : GPT_SECTOR;
+	if (!nor) {
+		/* the copy is the partition's first eraseblock; erasing it erases all */
+		c->rlen = info.erasesize;
+		c->elen = info.size;
+		return 0;
+	}
+	c->rlen = c->elen = round_up(n ? GPT_CANON - GPT_SECTOR : GPT_CANON, info.erasesize);
+	c->tail = n;
+	if (c->rlen > info.size)
+		return -1;
+	c->off = n ? (off_t)(info.size - c->rlen) : 0;
 	return 0;
+}
+
+/* Reads copy n's region; valid if it holds a sound GPT. */
+static int gpt_load(int n, struct gpt_copy *c)
+{
+	int fd;
+
+	memset(c, 0, sizeof(*c));
+	if (gpt_locate(n, c) < 0)
+		return -1;
+	fd = open(c->path, O_RDONLY);
+	if (fd < 0) {
+		fprintf(stderr, "openipc-bsel: cannot open %s\n", c->path);
+		return -1;
+	}
+	if (!c->is_file && !c->tail) {
+		long long start = c->off;
+
+		if (ioctl(fd, MEMGETBADBLOCK, &start) != 0) {
+			fprintf(stderr, "openipc-bsel: %s: first eraseblock is bad\n", c->path);
+			close(fd);
+			return -1;
+		}
+	}
+	c->raw = malloc(c->rlen);
+	if (!c->raw || pread(fd, c->raw, c->rlen, c->off) != (ssize_t)c->rlen) {
+		fprintf(stderr, "openipc-bsel: cannot read %s\n", c->path);
+		close(fd);
+		free(c->raw);
+		c->raw = NULL;
+		return -1;
+	}
+	close(fd);
+	if (c->tail) {
+		c->buf = calloc(1, GPT_CANON);
+		if (!c->buf)
+			return -1;
+		memcpy(c->buf + GPT_SECTOR, c->raw + c->rlen - GPT_SECTOR, GPT_SECTOR);
+		memcpy(c->buf + 2 * GPT_SECTOR, c->raw + c->rlen - GPT_SECTOR - GPT_ENTRIES_LEN,
+		       GPT_ENTRIES_LEN);
+		c->len = GPT_CANON;
+	} else {
+		c->buf = c->raw;
+		c->len = c->rlen;
+	}
+	c->valid = gpt_parse(c->buf, c->len, &c->g) == 0;
+	/* the NOR SPL reads exactly 128 entries of 128 bytes */
+	if (c->valid && gpt_is_nor() && (size_t)c->g.n * c->g.esz != GPT_ENTRIES_LEN)
+		c->valid = 0;
+	return 0;
+}
+
+static void gpt_free(struct gpt_copy *c)
+{
+	if (c->buf != c->raw)
+		free(c->buf);
+	free(c->raw);
+	c->buf = c->raw = NULL;
 }
 
 static int erased(const unsigned char *p, size_t n)
@@ -586,57 +737,77 @@ static int erased(const unsigned char *p, size_t n)
 }
 
 /*
- * Copy c's partition: buf (len bytes) written to its first eraseblock, page
- * by page, and read back; with buf NULL every eraseblock is erased and the
- * first read back as such. A file is overwritten instead.
+ * Writes copy c: canon (c->len bytes, gpt_parse() form) into its region and
+ * reads it back. With canon NULL the copy is erased: the whole partition on
+ * NAND, the region otherwise -- for the NOR backup, the table's own bytes; the
+ * rest of the region keeps what it held. A file is overwritten instead.
  */
-static int gpt_store(struct gpt_copy *c, const unsigned char *buf)
+static int gpt_store(struct gpt_copy *c, const unsigned char *canon)
 {
-	unsigned char *check = malloc(c->len);
-	uint32_t off;
+	unsigned char *img = malloc(c->rlen), *check = malloc(c->rlen);
+	size_t off;
 	int fd, ret = -1;
 
+	if (!img || !check)
+		goto out_nofd;
+	if (c->tail) {
+		memcpy(img, c->raw, c->rlen);
+		if (canon) {
+			memcpy(img + c->rlen - GPT_SECTOR, canon + GPT_SECTOR, GPT_SECTOR);
+			memcpy(img + c->rlen - GPT_SECTOR - GPT_ENTRIES_LEN, canon + 2 * GPT_SECTOR,
+			       GPT_ENTRIES_LEN);
+		} else {
+			memset(img + c->rlen - GPT_SECTOR - GPT_ENTRIES_LEN, 0xFF,
+			       GPT_SECTOR + GPT_ENTRIES_LEN);
+		}
+	} else {
+		memset(img, 0xFF, c->rlen);
+		if (canon)
+			memcpy(img, canon, c->len);
+	}
+
 	fd = open(c->path, c->is_file ? O_WRONLY : O_RDWR);
-	if (!check || fd < 0) {
+	if (fd < 0) {
 		fprintf(stderr, "openipc-bsel: cannot open %s\n", c->path);
-		goto out;
+		goto out_nofd;
 	}
 	if (c->is_file) {
-		memset(check, 0xFF, c->len);
-		if (pwrite(fd, buf ? buf : check, c->len, 0) == c->len)
+		if (pwrite(fd, img, c->rlen, c->off) == (ssize_t)c->rlen)
 			ret = 0;
 		else
 			fprintf(stderr, "openipc-bsel: cannot write %s\n", c->path);
 		goto out;
 	}
-	for (off = 0; off < (buf ? c->info.erasesize : c->info.size); off += c->info.erasesize) {
-		struct erase_info_user ei = { .start = off, .length = c->info.erasesize };
-		long long bad = off;
+	for (off = 0; off < (canon || c->tail ? c->rlen : c->elen); off += c->erasesize) {
+		struct erase_info_user ei = { .start = c->off + off, .length = c->erasesize };
+		long long bad = c->off + off;
 
 		if (off && ioctl(fd, MEMGETBADBLOCK, &bad) != 0)
 			continue;
 		if (ioctl(fd, MEMERASE, &ei) != 0) {
-			fprintf(stderr, "openipc-bsel: %s: erase failed at 0x%x\n", c->path, off);
+			fprintf(stderr, "openipc-bsel: %s: erase failed at 0x%llx\n", c->path,
+				(unsigned long long)(c->off + off));
 			goto out;
 		}
 	}
-	for (off = 0; buf && off < c->info.erasesize; off += c->info.writesize) {
-		if (erased(buf + off, c->info.writesize))
+	for (off = 0; off < c->rlen; off += c->writesize) {
+		if (erased(img + off, c->writesize))
 			continue; /* erased already; programming 0xFF would only spend a write */
-		if (pwrite(fd, buf + off, c->info.writesize, off) != (ssize_t)c->info.writesize) {
-			fprintf(stderr, "openipc-bsel: %s: write failed at 0x%x\n", c->path, off);
+		if (pwrite(fd, img + off, c->writesize, c->off + off) != (ssize_t)c->writesize) {
+			fprintf(stderr, "openipc-bsel: %s: write failed at 0x%llx\n", c->path,
+				(unsigned long long)(c->off + off));
 			goto out;
 		}
 	}
-	if (pread(fd, check, c->len, 0) != c->len ||
-	    (buf ? memcmp(check, buf, c->len) != 0 : !erased(check, c->len))) {
+	if (pread(fd, check, c->rlen, c->off) != (ssize_t)c->rlen || memcmp(check, img, c->rlen) != 0) {
 		fprintf(stderr, "openipc-bsel: %s: readback differs\n", c->path);
 		goto out;
 	}
 	ret = 0;
 out:
-	if (fd >= 0)
-		close(fd);
+	close(fd);
+out_nofd:
+	free(img);
 	free(check);
 	return ret;
 }
@@ -649,6 +820,7 @@ static int gpt_open(struct gpt_copy c[2])
 {
 	int b0, b1;
 
+	memset(c, 0, 2 * sizeof(*c));
 	if (gpt_load(0, &c[0]) < 0 || gpt_load(1, &c[1]) < 0)
 		return -1;
 	if (!c[0].valid && !c[1].valid) {
@@ -676,8 +848,8 @@ static int gpt_check(void)
 	src = gpt_open(c);
 	if (src >= 0)
 		bank = gpt_bank(&c[src].g);
-	free(c[0].buf);
-	free(c[1].buf);
+	gpt_free(&c[0]);
+	gpt_free(&c[1]);
 	return bank;
 }
 
@@ -710,6 +882,12 @@ static int gpt_update(int bank)
 		goto out;
 	}
 	last = src ? get_le64(c[src].buf + GPT_SECTOR + 24) : get_le64(c[src].buf + GPT_SECTOR + 32);
+	/* On NOR the backup's place is fixed by the chip's end: the disk must end there too. */
+	if (c[1].tail && NOR_GPT_DISK + (last + 1) * GPT_SECTOR != (uint64_t)c[1].off + c[1].rlen) {
+		fprintf(stderr, "openipc-bsel: the GPT's last sector (%llu) is not the chip's: not written\n",
+			(unsigned long long)last);
+		goto out;
+	}
 	gpt_reform(&ng, dst, last);
 	if (dst == 0)
 		gpt_pmbr(nbuf, last);
@@ -728,17 +906,17 @@ static int gpt_update(int bank)
 		       bank, changed, src, dst);
 out:
 	free(nbuf);
-	free(c[0].buf);
-	free(c[1].buf);
+	gpt_free(&c[0]);
+	gpt_free(&c[1]);
 	return ret;
 }
 
 /*
  * The bank the running kernel's root came from, by the userapp partition the
- * SPL named in ubi.mtd= (a number, or a name). -1 if there is none, e.g. on a
- * RAM boot.
+ * SPL put on the command line: ubi.mtd= (NAND; a number or a name) or
+ * root=/dev/mtdblockN (NOR). -1 if there is none, e.g. on a RAM boot.
  */
-static int find_bank_from_ubi_mtd(void)
+static int find_bank_from_cmdline_userapp(void)
 {
 	FILE *fp;
 	char buf[2048], arg[64], line[256], name[64];
@@ -752,9 +930,15 @@ static int find_bank_from_ubi_mtd(void)
 	n = fread(buf, 1, sizeof(buf) - 1, fp);
 	fclose(fp);
 	buf[n] = '\0';
-	p = strstr(buf, "ubi.mtd=");
-	if (!p || sscanf(p + strlen("ubi.mtd="), "%63[^, \n]", arg) != 1)
+	if ((p = strstr(buf, "ubi.mtd=")) != NULL) {
+		if (sscanf(p + strlen("ubi.mtd="), "%63[^, \n]", arg) != 1)
+			return -1;
+	} else if ((p = strstr(buf, "root=/dev/mtdblock")) != NULL) {
+		if (sscanf(p + strlen("root=/dev/mtdblock"), "%63[0-9]", arg) != 1)
+			return -1;
+	} else {
 		return -1;
+	}
 	if (isdigit((unsigned char)arg[0])) {
 		num = atoi(arg);
 		arg[0] = '\0';
@@ -779,7 +963,7 @@ static int find_bank_from_ubi_mtd(void)
 
 static void usage(void)
 {
-	fprintf(stderr, "usage: openipc-bsel [-f gpt0-image -g gpt1-image] {check_flash | check_cmdline | set 0 | set 1 | switch}\n");
+	fprintf(stderr, "usage: openipc-bsel [-f gpt0-image -g gpt1-image | -F nor-chip-image] {check_flash | check_cmdline | set 0 | set 1 | switch}\n");
 }
 
 static int parse_bank_arg(const char *arg)
@@ -791,18 +975,19 @@ static int parse_bank_arg(const char *arg)
 	return -1;
 }
 
-/* The board keeps its bank in gpt0/gpt1 (or -f/-g named images), not in "sel". */
+/* The board keeps its bank in a GPT (gpt0/gpt1, "gpt", or -f/-g/-F images), not in "sel". */
 static int uses_gpt(void)
 {
-	return gpt_image[0] || gpt_image[1] || (find_sel_mtd_num() < 0 && find_mtd_by_name("gpt0") >= 0);
+	return gpt_image[0] || gpt_image[1] || nor_image ||
+	       (find_sel_mtd_num() < 0 && (find_mtd_by_name("gpt0") >= 0 || find_mtd_by_name("gpt") >= 0));
 }
 
-/* The running bank: fpvbsel= (Ascent), or the userapp ubi.mtd= names (P1). */
+/* The running bank: fpvbsel= (Ascent), or the userapp the SPL put on the command line (P1). */
 static int find_running_bank(void)
 {
 	int bank = find_bsel_from_cmdline();
 
-	return bank >= 0 ? bank : find_bank_from_ubi_mtd();
+	return bank >= 0 ? bank : find_bank_from_cmdline_userapp();
 }
 
 static int read_current_bank(void)
@@ -846,7 +1031,7 @@ static int do_set_bank(const char *bank_arg)
 
 	mtdnum = find_sel_mtd_num();
 	if (mtdnum < 0) {
-		fprintf(stderr, "openipc-bsel: no \"sel\" or \"gpt0\" partition in /proc/mtd\n");
+		fprintf(stderr, "openipc-bsel: no \"sel\", \"gpt0\" or \"gpt\" partition in /proc/mtd\n");
 		return 1;
 	}
 	snprintf(mtddev, sizeof(mtddev), "/dev/mtd%d", mtdnum);
@@ -874,13 +1059,17 @@ int main(int argc, char **argv)
 	char mtddev[64];
 	int mtdnum;
 
-	while (argc >= 3 && (strcmp(argv[1], "-f") == 0 || strcmp(argv[1], "-g") == 0)) {
-		gpt_image[argv[1][1] == 'g'] = argv[2];
+	while (argc >= 3 && (strcmp(argv[1], "-f") == 0 || strcmp(argv[1], "-g") == 0 ||
+			     strcmp(argv[1], "-F") == 0)) {
+		if (argv[1][1] == 'F')
+			nor_image = argv[2];
+		else
+			gpt_image[argv[1][1] == 'g'] = argv[2];
 		argv += 2;
 		argc -= 2;
 	}
-	if (!gpt_image[0] != !gpt_image[1]) {
-		fprintf(stderr, "openipc-bsel: -f (gpt0) and -g (gpt1) go together\n");
+	if (!gpt_image[0] != !gpt_image[1] || (nor_image && gpt_image[0])) {
+		fprintf(stderr, "openipc-bsel: -f (gpt0) and -g (gpt1) go together, -F alone\n");
 		return 1;
 	}
 
@@ -897,7 +1086,7 @@ int main(int argc, char **argv)
 		} else {
 			mtdnum = find_sel_mtd_num();
 			if (mtdnum < 0) {
-				fprintf(stderr, "openipc-bsel: no \"sel\" or \"gpt0\" partition in /proc/mtd\n");
+				fprintf(stderr, "openipc-bsel: no \"sel\", \"gpt0\" or \"gpt\" partition in /proc/mtd\n");
 				return 1;
 			}
 			snprintf(mtddev, sizeof(mtddev), "/dev/mtd%d", mtdnum);
