@@ -125,28 +125,63 @@ def usb_backend():
     return _backend[0]
 
 
+def _rom():
+    return usb.core.find(idVendor=ROM_VID, idProduct=ROM_PID, backend=usb_backend())
+
+
+# Windows only: how long a device at the stale instance's address may stay
+# without ever having gone before it is taken anyway (see find_rom).
+STALE_GRACE = 5.0
+
+
 def find_rom(timeout=10.0, not_addr=None, settle=0.5):
-    """Wait for a stable ROM device; not_addr=(bus, address) skips a stale instance."""
+    """Wait for a stable ROM device; not_addr=(bus, address) skips a stale instance.
+
+    The stale instance is the one a session was just fed, which the ROM
+    leaves for good (it jumps); the next one is the ROM back after the
+    re-entry or a drop-off. Linux gives a re-enumerated device a new
+    address, so the address tells them apart. libusb on Windows reports the
+    hub port as the address, the same for every instance: there the
+    device's absence in between does, watched every 50 ms -- and should it
+    come back too fast to be seen gone, a device at that address is taken
+    after STALE_GRACE seconds all the same (a dead instance fails its first
+    transfer, and run_session waits for the next).
+    """
     end = time.time() + timeout
+    gone = not_addr is None
+    since = None
     while time.time() < end:
-        dev = usb.core.find(idVendor=ROM_VID, idProduct=ROM_PID, backend=usb_backend())
-        if dev is not None and settle:
-            time.sleep(settle)
-            again = usb.core.find(idVendor=ROM_VID, idProduct=ROM_PID, backend=usb_backend())
-            if again is None or (again.bus, again.address) != (dev.bus, dev.address):
+        dev = _rom()
+        if dev is None:
+            gone = True
+            time.sleep(0.05)
+            continue
+        if settle:
+            stable, t_end = True, time.time() + settle
+            while stable and time.time() < t_end:
+                time.sleep(0.05)
+                again = _rom()
+                if again is None:
+                    gone, stable = True, False
+                elif (again.bus, again.address) != (dev.bus, dev.address):
+                    stable = False
+            if not stable:
                 continue
-        if dev is not None and (not_addr is None or (dev.bus, dev.address) != not_addr):
-            try:
-                if dev.is_kernel_driver_active(0):
-                    dev.detach_kernel_driver(0)
-            except Exception:
-                pass
-            try:
-                dev.set_configuration()
-            except (usb.core.USBError, NotImplementedError):
-                pass
-            return dev
-        time.sleep(0.1)
+        if not gone and (dev.bus, dev.address) == not_addr:
+            since = since or time.time()
+            if os.name != "nt" or time.time() - since < STALE_GRACE:
+                time.sleep(0.05)
+                continue
+        try:
+            if dev.is_kernel_driver_active(0):
+                dev.detach_kernel_driver(0)
+        except Exception:
+            pass
+        try:
+            dev.set_configuration()
+        except (usb.core.USBError, NotImplementedError):
+            pass
+        return dev
     return None
 
 
