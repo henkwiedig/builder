@@ -161,10 +161,30 @@ flash. On the AIO the overlay is shared, so an OpenIPC upgrade keeps every
 setting, as on any OpenIPC NOR camera; `-n` stages an empty settings blob
 (`OPENIPC-OVL1`) that `/init` turns into an erased overlay on the first boot.
 
+USB: stock runs the AR9311 as the SKY does, a device (the RNDIS + serial
+gadget 1d6b:0101 on dwc2, `dr_mode = "otg"`), and talks to the flight
+controller over UART (MSP on ttyS1/ttyS2), never as a USB host; this
+kernel's dwc2 is device-only. The board's USB hub (seen on photos) then puts
+the FC's VCP and the air unit side by side behind the AIO's one USB-C port
+-- an inference, not seen on a unit.
+
 Install: the stock goggles' air unit update, as on the SKY (image named as
-BetaFPV's, `P1_SKY_AIO_*`, on the goggles' card). There is no RAM boot or USB
-flasher for it: `ar9311-usbboot.py` patches the NAND SPL, `ar9311-usbburn.py`
-speaks the NAND U-Boot.
+BetaFPV's, `P1_SKY_AIO_*`, on the goggles' card), or the stock U-Boot's USB
+upgrade: the AIO's U-Boot has the SKY's ("Artosyn Artousb Uboot HID"), so
+`ar9311-usbburn.py flash --aio P1_SKY_AIO_..._OpenIPC_<sha>.img --from-stock`
+(`--aio` because the tool cannot see which board is on the cable; untested
+on an AIO).
+
+RAM boot: `ar9311-usbboot.py linux`, as on the SKY, with the AIO build's
+kernel, initramfs and dtb (picked by itself from the AIO's images). The
+patched SKY SPL and U-Boot never touch the board's flash and the vendor
+(DDR training) blob is the AIO's own byte for byte; to reach the mask ROM,
+hold the SPI-NOR's CLK (pin 6 of an 8-pin part) to ground while the board
+powers up. Unverified: that the SKY SPL's DDR setup is the AIO's (its own
+SPL is another build), and whether Linux sees the NOR in a RAM boot -- on
+the SKY the kernel only reads the SPI-NAND after U-Boot has set up the
+controller (`--nand-root`), and nothing sets it up for the NOR here. So the
+RAM boot runs OpenIPC without the flash; installing from it waits on that.
 
 NOT hardware-tested -- no AIO unit has run any of it. Open, for the first
 unit (stock shell over serial): `cat /proc/mtd` and the boot log's

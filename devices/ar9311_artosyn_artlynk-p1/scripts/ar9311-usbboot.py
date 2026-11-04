@@ -6,7 +6,10 @@ needed. Nothing is written to the board's NAND.
   ar9311-usbboot.py linux  [--images DIR] [--serial TTY [--root-password PW]]
       patched stock SPL + U-Boot, then the ar9311_artosyn_artlynk-p1 build's
       kernel/initramfs/dtb; U-Boot autoboots them (no UART needed), --serial
-      shows the boot log
+      shows the boot log. The ar9311_artosyn_artlynk-p1-aio build's too (P1
+      SKY AIO, SPI-NOR): nothing here reads the board's flash, and its
+      vendor blob is the SKY's; its dtb (artlynk-p1-aio.dtb) is picked when
+      the images have no proxima-9311-air.dtb
   ar9311-usbboot.py linux --nand-root ...
       kernel/dtb only, root on the rootfs flashed to userapp1 (slot B), with
       the dtb's own (flash boot) command line: proves a slot-B install boots
@@ -15,7 +18,9 @@ needed. Nothing is written to the board's NAND.
   ar9311-usbboot.py spl    <loader.bin>        just run an IMGI loader
 
 The board has to be in its mask-ROM USB mode (enumerates as 5343:0200
-"SCA200 usb gadget"): with no bootable flash it lands there on power-up.
+"SCA200 usb gadget"): with no bootable flash it lands there on power-up --
+on a board with flash, hold the flash's CLK line to ground while it powers
+up (SPI-NAND on the SKY, SPI-NOR on the AIO).
 Host needs pyusb (+ pyserial for --serial / the uboot command) and access to
 the USB device (udev rule for 5343:0200, e.g. MODE="0660", GROUP="plugdev").
 The serial console is /dev/ttyUSB0 at 1152000 baud; nothing else may hold it.
@@ -210,7 +215,15 @@ SPL_PATCHES = {  # addr: (original, patched)
 }
 
 
-def patch_spl(payload):
+# The P1 SKY AIO (SPI-NOR): the SKY SPL's own device tree is the AIO SPL's --
+# the same DDR node (PHY config and timings) -- but for the pad setup of
+# pins 0x53-0x56, 0x5b, 0x5c (pinctrl-cfgs, the flash's, it seems): 0x0a on
+# the SKY, 0xca on the AIO. An AIO RAM boot gets the AIO's.
+SPL_PADS_SKY = b"".join(struct.pack(">I", pin << 16 | 0x010a) for pin in (0x53, 0x54, 0x55, 0x56, 0x5b, 0x5c))
+SPL_PADS_AIO = b"".join(struct.pack(">I", pin << 16 | 0x01ca) for pin in (0x53, 0x54, 0x55, 0x56, 0x5b, 0x5c))
+
+
+def patch_spl(payload, aio=False):
     if len(payload) != SPL_SIZE:
         sys.exit(f"SPL size {len(payload):#x}, the patch is for the v2.0.5-v2.1.2 SPL ({SPL_SIZE:#x})")
     p = bytearray(payload)
@@ -219,6 +232,11 @@ def patch_spl(payload):
         if p[o:o + len(orig)] != orig:
             sys.exit(f"SPL bytes at {addr:#x} differ: not the v2.0.5-v2.1.2 SPL")
         p[o:o + len(new)] = new
+    if aio:
+        if p.count(SPL_PADS_SKY) != 1:
+            sys.exit("SPL: the flash pad setup is not where the v2.1.2 SPL has it")
+        o = p.find(SPL_PADS_SKY)
+        p[o:o + len(SPL_PADS_AIO)] = SPL_PADS_AIO
     return bytes(p) + SPL_STUB
 
 
@@ -365,11 +383,20 @@ def cmd_spl(a):
     print("started - watch the serial console")
 
 
+def aio_build(images):
+    """The images are an ar9311_artosyn_artlynk-p1-aio build's (P1 SKY AIO)."""
+    return (os.path.exists(os.path.join(images, "artlynk-p1-aio.dtb")) and
+            not os.path.exists(os.path.join(images, "proxima-9311-air.dtb")))
+
+
 def boot_uboot(a, extra=(), env=None):
     """Session 1: patched SPL + virtual flash; session 2: U-Boot (+ extra) into DDR."""
     blobs = os.path.join(a.images, "artlynk-p1")
     _, payload, load = parse_loader(os.path.join(blobs, "loader.bin"))
-    hdr, spl = imgi_header(load, patch_spl(payload))
+    aio = aio_build(a.images)
+    if aio:
+        print("P1 SKY AIO build: the AIO's flash pad setup in the SPL")
+    hdr, spl = imgi_header(load, patch_spl(payload, aio))
     vflash = build_vflash(read(os.path.join(blobs, "vendor.img")))
     uboot = read(os.path.join(blobs, "uboot0.img"))
     if env:
@@ -391,6 +418,12 @@ def cmd_uboot(a):
 
 def cmd_linux(a):
     kernel = read(os.path.join(a.images, "uImage.ar9311"))
+    if a.dtb is None:
+        # the P1 SKY build's, else the AIO build's
+        a.dtb = next((d for d in ("proxima-9311-air.dtb", "artlynk-p1-aio.dtb")
+                      if os.path.exists(os.path.join(a.images, d))), "proxima-9311-air.dtb")
+    if a.nand_root and a.dtb == "artlynk-p1-aio.dtb":
+        sys.exit("--nand-root: the AIO has no NAND (its rootfs is a squashfs on the NOR)")
     dtb = read(os.path.join(a.images, a.dtb))
     if kernel[:4] != b"OTRA":
         sys.exit("uImage.ar9311: not the OTRA kernel container")
@@ -465,7 +498,8 @@ def main():
                        help="serial console" + (" (optional: boot log, --root-password)" if name == "linux" else ""))
         p.set_defaults(fn=fn)
         if name == "linux":
-            p.add_argument("--dtb", default="proxima-9311-air.dtb")
+            p.add_argument("--dtb", default=None,
+                           help="dtb in --images (default: proxima-9311-air.dtb, else artlynk-p1-aio.dtb)")
             p.add_argument("--nand-root", action="store_true",
                            help="no initramfs: mount the rootfs flashed to userapp1 (slot B), whatever slot is active")
             p.add_argument("--bootargs",

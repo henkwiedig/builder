@@ -15,9 +15,10 @@
 #   BR2_PACKAGE_ARTLYNK_P1_VENDOR_FIRMWARE_AIO
 # - sysupgrade, S01fwenv and openipc-bsel tell NOR from NAND by the
 #   partitions: "gpt" here, gpt0/gpt1 on the SKY
-# There is no RAM boot (ar9311-usbboot.py patches the NAND SPL) and no USB
-# flasher (ar9311-usbburn.py) for it; it installs through the stock goggles'
-# air unit update, as the SKY can.
+# RAM boot as on the SKY (ar9311-usbboot.py linux; the patched SKY SPL and
+# U-Boot never touch the flash), with this build's kernel, initramfs and
+# artlynk-p1-aio.dtb. It installs through the stock goggles' air unit update
+# or the stock U-Boot's USB upgrade (ar9311-usbburn.py --aio), as the SKY can.
 #
 # Quad Cortex-A53, 256 MiB DDR, AR8030 baseband on SDIO (mmc0@01b00000, reset
 # on GPIO23), dwc2 USB, NT99235 or SC231AI camera, no PHY.
@@ -90,6 +91,10 @@ BR2_PACKAGE_BUSYBOX_CONFIG="$(BR2_EXTERNAL)/package/busybox/busybox.config"
 BR2_PACKAGE_EXFATPROGS=y
 BR2_PACKAGE_UBOOT_TOOLS=y
 # BR2_PACKAGE_IFUPDOWN_SCRIPTS is not set
+# rootfs.cpio.gz: RAM boot over USB (ROM loader -> U-Boot -> bootm with it
+# as initrd), as on the SKY.
+BR2_TARGET_ROOTFS_CPIO=y
+BR2_TARGET_ROOTFS_CPIO_GZIP=y
 # rootfs.squashfs for userapp0/1 is made by post-image.sh from Buildroot's
 # rootfs.tar (host-squashfs's sqfstar). BR2_TARGET_ROOTFS_SQUASHFS stays off:
 # firmware's repack then wants a uImage of at most 2 MiB.

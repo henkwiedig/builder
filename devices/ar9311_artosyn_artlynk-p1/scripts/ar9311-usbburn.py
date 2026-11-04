@@ -4,6 +4,11 @@ Flash a BetaFPV P1 SKY (Artosyn PROXIMA 9311) through its stock U-Boot's USB
 upgrade -- no SSH, no pins, no RAM boot -- with any update image in BetaFPV's
 format: their P1_SKY_*.img, or this build's P1_SKY_*_OpenIPC_*.img.
 
+The P1 SKY AIO (SPI-NOR, ar9311_artosyn_artlynk-p1-aio) has the same
+U-Boot USB upgrade ("Artosyn Artousb Uboot HID", the same commands and
+strings; its U-Boot writes the NOR itself): its P1_SKY_AIO_*.img with --aio.
+Untested on an AIO.
+
   ar9311-usbburn.py flash IMAGE [--from-stock [TTY]] [--debug]
   ar9311-usbburn.py info IMAGE
   ar9311-usbburn.py probe [--from-stock [TTY]]
@@ -107,7 +112,7 @@ def data_reports(image):
         yield bytes((outer(CONT, chunks, i) + image[pos:pos + CONT]).ljust(MTU, b"\0"))
 
 
-def check_image(data):
+def check_image(data, aio=False):
     """(product, customer, signed) after checking what U-Boot needs."""
     if len(data) < 0x220 or struct.unpack_from("<I", data, 0)[0] != IMAGE_MAGIC:
         sys.exit("not an ARTO update image")
@@ -115,12 +120,20 @@ def check_image(data):
     body = 0x100 + hext + 0x120
     if hashlib.sha256(data[body:]).digest() != data[0x100 + hext:0x100 + hext + 32]:
         sys.exit("SHA-256 mismatch: damaged or truncated")
-    if data[6] != 2:
-        sys.exit(f"flash type {data[6]}, not NAND")
     product = data[0x80:0xc0].split(b"\0")[0].decode(errors="replace")
-    # P1_SKY up to 2.0.x, HM since 2.1.x (the AIO's too: refused as NOR above)
+    # P1_SKY up to 2.0.x, HM since 2.1.x (the AIO's too, as NOR)
     if product not in ("P1_SKY", "HM"):
         sys.exit(f"product {product!r}, not P1_SKY (or HM): not a P1 SKY image")
+    # Which board is on the cable, the tool cannot see, and U-Boot shows no
+    # sign of refusing the other flash's layout: the AIO (NOR, flash type 0)
+    # is named with --aio, a NAND image is refused with it.
+    if data[6] == 0 and product == "HM":
+        if not aio:
+            sys.exit("a P1 SKY AIO (NOR) image: --aio if an AIO is on the cable")
+    elif data[6] != 2:
+        sys.exit(f"flash type {data[6]}, not NAND")
+    elif aio:
+        sys.exit("a P1 SKY (NAND) image: not for an AIO")
     customer = data[0x2c:0x40].split(b"\0")[0].decode(errors="replace")
     return product, customer, any(data[0x100 + hext + 32:body])
 
@@ -262,7 +275,7 @@ def report(msgs, state):
 
 def cmd_flash(a):
     data = open(a.image, "rb").read()
-    product, customer, signed = check_image(data)
+    product, customer, signed = check_image(data, a.aio)
     print(f"{os.path.basename(a.image)}: {product}, customer {customer!r}, "
           f"{'signed' if signed else 'unsigned'}, {len(data)} bytes")
     if a.from_stock:
@@ -335,7 +348,7 @@ def cmd_probe(a):
 
 def cmd_info(a):
     data = open(a.image, "rb").read()
-    product, customer, signed = check_image(data)
+    product, customer, signed = check_image(data, a.aio)
     print(f"{product}, customer {customer!r}, {'signed' if signed else 'unsigned'}, "
           f"{len(data)} bytes, ~{len(data) / 27.5 / 1024 / 60:.0f} min upload")
 
@@ -345,6 +358,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("flash", help="flash an update image through U-Boot's USB upgrade")
     p.add_argument("image", help="P1_SKY_*.img (stock) or P1_SKY_*_OpenIPC_*.img")
+    p.add_argument("--aio", action="store_true",
+                   help="the board is a P1 SKY AIO (SPI-NOR): its images, P1_SKY_AIO_*.img (untested)")
     p.add_argument("--from-stock", nargs="?", const="/dev/ttyACM0", metavar="TTY",
                    help="send stock's upgrade command first (default /dev/ttyACM0)")
     p.add_argument("--timeout", type=float, default=60, help="seconds to wait for the gadget")
@@ -359,6 +374,7 @@ def main():
     p.set_defaults(fn=cmd_probe)
     p = sub.add_parser("info", help="check an image as flash would")
     p.add_argument("image")
+    p.add_argument("--aio", action="store_true", help="as flash --aio")
     p.set_defaults(fn=cmd_info)
     a = ap.parse_args()
     a.fn(a)
