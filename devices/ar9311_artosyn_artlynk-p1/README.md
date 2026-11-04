@@ -88,6 +88,14 @@ stock in it):
 $S/ar9311-usbburn.py flash P1_SKY_<release>_OpenIPC_<sha>.img --from-stock   # ~7 min upload, then power-cycle
 ```
 
+Windows: `ar9311-usbburn.py` and `ar9311-usbboot.py` run there too, with
+`pip install pyusb pyserial libusb-package` and WinUSB bound once with Zadig
+to the device each one talks to (U-Boot's upgrade gadget 1d6b:0100, the
+mask ROM 5343:0200; see the scripts' `--help`). `--from-stock` finds the
+stock serial gadget's COM port by its USB ID; the console is `--serial COMn`.
+`ar9311-usbboot.py` wants a build's `output/images` (`--images`), including
+`artlynk-p1/`.
+
 `ar9311-install.py install` checks the backup is this unit's (its `factory`
 partition, the unit's RF calibration), uploads the image and runs the board's
 `sysupgrade`; it works from a RAM boot and from an installed system.

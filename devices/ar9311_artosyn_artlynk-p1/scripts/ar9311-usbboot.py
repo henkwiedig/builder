@@ -25,6 +25,13 @@ Host needs pyusb (+ pyserial for --serial / the uboot command) and access to
 the USB device (udev rule for 5343:0200, e.g. MODE="0660", GROUP="plugdev").
 The serial console is /dev/ttyUSB0 at 1152000 baud; nothing else may hold it.
 
+Windows: Python 3 with `pip install pyusb pyserial libusb-package` (the last
+brings the libusb DLL), and WinUSB bound to 5343:0200 once with Zadig
+(https://zadig.akeo.ie -- Options > List All Devices, "SCA200 usb gadget"
+or 5343 0200, while the board sits in the mask ROM; it drops off and comes
+back every few seconds, the driver sticks to the ID). The serial console is
+a COM port: --serial COMn.
+
 The stock blobs (loader.bin, vendor.img, uboot0.img) come from the build's
 output/images/artlynk-p1/, extracted from the stock P1 image by
 package/artlynk-p1-vendor-firmware.
@@ -100,14 +107,32 @@ MAX_XFER = 0x1000
 HDR_ADDR = 0x100040
 
 
+_backend = []
+
+
+def usb_backend():
+    """pyusb's libusb backend: the system's, else the libusb-package wheel's (Windows)."""
+    if not _backend:
+        import usb.backend.libusb1
+        backend = usb.backend.libusb1.get_backend()
+        if backend is None:
+            try:
+                import libusb_package
+            except ImportError:
+                sys.exit("no libusb found: pip install libusb-package (Windows), or the system's libusb-1.0")
+            backend = libusb_package.get_libusb1_backend()
+        _backend.append(backend)
+    return _backend[0]
+
+
 def find_rom(timeout=10.0, not_addr=None, settle=0.5):
     """Wait for a stable ROM device; not_addr=(bus, address) skips a stale instance."""
     end = time.time() + timeout
     while time.time() < end:
-        dev = usb.core.find(idVendor=ROM_VID, idProduct=ROM_PID)
+        dev = usb.core.find(idVendor=ROM_VID, idProduct=ROM_PID, backend=usb_backend())
         if dev is not None and settle:
             time.sleep(settle)
-            again = usb.core.find(idVendor=ROM_VID, idProduct=ROM_PID)
+            again = usb.core.find(idVendor=ROM_VID, idProduct=ROM_PID, backend=usb_backend())
             if again is None or (again.bus, again.address) != (dev.bus, dev.address):
                 continue
         if dev is not None and (not_addr is None or (dev.bus, dev.address) != not_addr):
@@ -118,7 +143,7 @@ def find_rom(timeout=10.0, not_addr=None, settle=0.5):
                 pass
             try:
                 dev.set_configuration()
-            except usb.core.USBError:
+            except (usb.core.USBError, NotImplementedError):
                 pass
             return dev
         time.sleep(0.1)
@@ -151,6 +176,8 @@ def run_session(writes, timeout, not_addr=None, regs=()):
                 write_mem(dev, addr, data, label)
             for addr, value in regs:
                 dev.ctrl_transfer(0x40, 0x0C, 0, 0, _pkt(addr, struct.pack("<I", value)), timeout=5000)
+        except NotImplementedError as e:
+            sys.exit(f"libusb cannot drive 5343:0200 ({e}): bind WinUSB to it with Zadig (see --help)")
         except usb.core.USBError as e:
             print(f"  ROM device dropped off ({e}), retrying on its next enumeration")
             usb.util.dispose_resources(dev)
@@ -413,7 +440,8 @@ def boot_uboot(a, extra=(), env=None):
 
 def cmd_uboot(a):
     boot_uboot(a)
-    print(f"started - U-Boot on {a.serial} at 1152000 baud (Ctrl-C twice for the prompt)")
+    print(f"started - U-Boot on {a.serial or 'the serial console (--serial)'} at 1152000 baud "
+          "(Ctrl-C twice for the prompt)")
 
 
 def cmd_linux(a):
@@ -494,7 +522,7 @@ def main():
         p = sub.add_parser(name, help=help_)
         p.add_argument("--images", default=DEFAULT_IMAGES, help=f"build output/images (default {DEFAULT_IMAGES})")
         p.add_argument("--uboot-addr", type=lambda v: int(v, 0), default=0x21000000)
-        p.add_argument("--serial", default="/dev/ttyUSB0" if name == "uboot" else None,
+        p.add_argument("--serial", default="/dev/ttyUSB0" if name == "uboot" and os.name == "posix" else None,
                        help="serial console" + (" (optional: boot log, --root-password)" if name == "linux" else ""))
         p.set_defaults(fn=fn)
         if name == "linux":

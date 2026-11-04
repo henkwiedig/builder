@@ -17,8 +17,8 @@ Untested on an AIO.
       back is printed raw
 
 Getting there: the stock firmware reboots into U-Boot's upgrade mode on a
-10-byte command over its USB serial gadget (--from-stock sends it, default
-/dev/ttyACM0 at 1152000 baud). U-Boot then enumerates as 1d6b:0100 "USB
+10-byte command over its USB serial gadget (--from-stock sends it, at
+1152000 baud, to the 1d6b:0101 serial port unless named). U-Boot then enumerates as 1d6b:0100 "USB
 download gadget" (HID) and takes one image. An installed OpenIPC does not
 answer that command; "openipc-bsel switch" (or set) to a slot with stock and
 a power cycle get there.
@@ -62,6 +62,16 @@ Access (and the serial gadget for --from-stock), e.g.
 /etc/udev/rules.d/80-artosyn.rules:
   SUBSYSTEM=="usb", ATTRS{idVendor}=="1d6b", ATTRS{idProduct}=="0100", MODE="0660", GROUP="plugdev"
   SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d6b", ATTRS{idProduct}=="0100", MODE="0660", GROUP="plugdev"
+
+Windows: Python 3 with `pip install pyusb pyserial libusb-package` (the last
+brings the libusb DLL). Windows binds 1d6b:0100 to its HID driver, which
+drops U-Boot's reports just as Linux's does, and has no hidraw to fall back
+to: bind WinUSB to it once with Zadig (https://zadig.akeo.ie -- Options >
+List All Devices, "USB download gadget" or 1D6B 0100; it shows up after
+--from-stock, so run that once and install the driver while U-Boot waits).
+The stock serial gadget (1d6b:0101) is an ordinary COM port there.
+--from-stock finds it by its USB ID on either system (on an AIO the flight
+controller's COM port sits behind the same USB hub), or takes COMn / a tty.
 """
 import argparse
 import glob
@@ -77,6 +87,7 @@ import threading
 import time
 
 VID_PID = "00001D6B:00000100"
+STOCK_GADGET = (0x1D6B, 0x0101)    # stock's RNDIS + serial gadget ("Sirius")
 REBOOT_CMD = b"\xAA\x05\x00\x1D\x00\x00\xCC\xEB\xAA\x00"
 SERIAL_BAUD = 1152000
 IMAGE_MAGIC = 0x4152544F
@@ -138,6 +149,47 @@ def check_image(data, aio=False):
     return product, customer, any(data[0x100 + hext + 32:body])
 
 
+def usb_backend():
+    """pyusb's libusb backend: the system's, else the libusb-package wheel's (Windows)."""
+    import usb.backend.libusb1
+    backend = usb.backend.libusb1.get_backend()
+    if backend is None:
+        try:
+            import libusb_package
+        except ImportError:
+            sys.exit("no libusb found: pip install libusb-package (Windows), or the system's libusb-1.0")
+        backend = libusb_package.get_libusb1_backend()
+    return backend
+
+
+def stock_port(port):
+    """The stock serial gadget's port: as given, or found by its USB ID ("auto")."""
+    if port != "auto":
+        return port
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        sys.exit("--from-stock needs pyserial")
+    found = sorted(p.device for p in list_ports.comports() if (p.vid, p.pid) == STOCK_GADGET)
+    if len(found) == 1:
+        return found[0]
+    if not found:
+        sys.exit("no stock serial gadget (1d6b:0101) found: is the unit on USB and running stock? "
+                 "--from-stock PORT names it")
+    sys.exit(f"several 1d6b:0101 serial ports ({', '.join(found)}): --from-stock PORT names the P1's")
+
+
+def send_reboot(port):
+    try:
+        import serial
+    except ImportError:
+        sys.exit("--from-stock needs pyserial")
+    port = stock_port(port)
+    with serial.Serial(port, SERIAL_BAUD, timeout=1) as s:
+        s.write(REBOOT_CMD)
+    print(f"sent the upgrade command on {port}")
+
+
 class Gadget:
     """U-Boot's upgrade gadget: libusb if allowed (status readable), else hidraw."""
 
@@ -158,12 +210,15 @@ class Gadget:
         except ImportError:
             usb = None
         if usb:
-            dev = usb.core.find(idVendor=0x1D6B, idProduct=0x0100)
+            dev = usb.core.find(idVendor=0x1D6B, idProduct=0x0100, backend=usb_backend())
             if dev is None:
                 return False
             try:
-                if dev.is_kernel_driver_active(0):
-                    dev.detach_kernel_driver(0)
+                try:
+                    if dev.is_kernel_driver_active(0):
+                        dev.detach_kernel_driver(0)
+                except NotImplementedError:
+                    pass   # Windows: no kernel driver to detach; WinUSB is bound (Zadig)
                 usb.util.claim_interface(dev, 0)
                 self.usb = dev
                 # A read is kept pending on endpoint 0x81 all the time, as
@@ -172,7 +227,10 @@ class Gadget:
                 threading.Thread(target=self.reader, daemon=True).start()
                 print(f"U-Boot upgrade gadget on USB bus {dev.bus} device {dev.address} (libusb)")
                 return True
-            except usb.core.USBError as e:
+            except (usb.core.USBError, NotImplementedError) as e:
+                if os.name == "nt":
+                    sys.exit(f"libusb: {e}: bind WinUSB to 1d6b:0100 with Zadig (see --help), "
+                             "then run this again while U-Boot still waits")
                 print(f"libusb: {e}; using hidraw, without U-Boot's status (udev rule, see --help)")
         for uevent in glob.glob("/sys/class/hidraw/hidraw*/device/uevent"):
             if f"HID_ID=0003:{VID_PID}" in open(uevent).read():
@@ -279,13 +337,7 @@ def cmd_flash(a):
     print(f"{os.path.basename(a.image)}: {product}, customer {customer!r}, "
           f"{'signed' if signed else 'unsigned'}, {len(data)} bytes")
     if a.from_stock:
-        try:
-            import serial
-        except ImportError:
-            sys.exit("--from-stock needs pyserial")
-        with serial.Serial(a.from_stock, SERIAL_BAUD, timeout=1) as s:
-            s.write(REBOOT_CMD)
-        print(f"sent the upgrade command on {a.from_stock}")
+        send_reboot(a.from_stock)
     g = Gadget(a.timeout, a.debug)
     state = {}
 
@@ -323,13 +375,7 @@ def cmd_flash(a):
 def cmd_probe(a):
     """64 bytes without the ARTO magic: rejected before any write; its answer raw."""
     if a.from_stock:
-        try:
-            import serial
-        except ImportError:
-            sys.exit("--from-stock needs pyserial")
-        with serial.Serial(a.from_stock, SERIAL_BAUD, timeout=1) as s:
-            s.write(REBOOT_CMD)
-        print(f"sent the upgrade command on {a.from_stock}")
+        send_reboot(a.from_stock)
     g = Gadget(a.timeout, debug=True)
     junk = bytes(64)
     g.write(start_cmd(len(junk)))
@@ -360,16 +406,18 @@ def main():
     p.add_argument("image", help="P1_SKY_*.img (stock) or P1_SKY_*_OpenIPC_*.img")
     p.add_argument("--aio", action="store_true",
                    help="the board is a P1 SKY AIO (SPI-NOR): its images, P1_SKY_AIO_*.img (untested)")
-    p.add_argument("--from-stock", nargs="?", const="/dev/ttyACM0", metavar="TTY",
-                   help="send stock's upgrade command first (default /dev/ttyACM0)")
+    p.add_argument("--from-stock", nargs="?", const="auto", metavar="PORT",
+                   help="send stock's upgrade command first, on PORT (COMn, /dev/ttyACMn; "
+                        "default: the 1d6b:0101 serial gadget's)")
     p.add_argument("--timeout", type=float, default=60, help="seconds to wait for the gadget")
     p.add_argument("--write-timeout", type=float, default=60,
                    help="seconds to wait for U-Boot's write after the upload (it takes 10-20)")
     p.add_argument("--debug", action="store_true", help="print every report U-Boot sends, raw")
     p.set_defaults(fn=cmd_flash)
     p = sub.add_parser("probe", help="U-Boot's status channel, with an image it rejects")
-    p.add_argument("--from-stock", nargs="?", const="/dev/ttyACM0", metavar="TTY",
-                   help="send stock's upgrade command first (default /dev/ttyACM0)")
+    p.add_argument("--from-stock", nargs="?", const="auto", metavar="PORT",
+                   help="send stock's upgrade command first, on PORT (COMn, /dev/ttyACMn; "
+                        "default: the 1d6b:0101 serial gadget's)")
     p.add_argument("--timeout", type=float, default=60, help="seconds to wait for the gadget")
     p.set_defaults(fn=cmd_probe)
     p = sub.add_parser("info", help="check an image as flash would")
