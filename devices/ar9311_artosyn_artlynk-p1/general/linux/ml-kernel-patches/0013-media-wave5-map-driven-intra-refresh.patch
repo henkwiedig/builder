@@ -1,0 +1,444 @@
+From: Henk Wiedig <hwiedig@googlemail.com>
+Subject: [PATCH] media: wave5: map-driven intra refresh
+
+The firmware's cyclic intra refresh (0001, REFRESH_MODE_CTU_ROWS) codes a
+band of CTU rows as intra in every picture. On a P1 two things show:
+
+- The band is softer than the inter-coded picture around it, which has
+  built detail up over many pictures. In a bench encode of flight footage
+  at 12 Mbit/s a refreshed block lost 10.5 % of its fine detail, and in
+  flight the band is seen sweeping down the picture ~6 times a second.
+- Intra prediction reaches into rows not yet refreshed. A decoder that
+  joined late, or lost a picture, was clean in the top strip only after
+  45-56 pictures (live, 60 fps), against a refresh period of 9.
+
+The firmware also takes a custom map per picture
+(W5_CMD_ENC_PIC_CUSTOM_MAP_OPTION_ADDR/PARAM), which the driver writes as
+0: 64 bits a CTU in raster order, [1:0] a forced mode (2 = intra), [31:8]
+a QP for each 32x32 quarter, [63:32] a lambda. On the P1's WAVE521C
+(firmware 329715) the mode map works (a cold decode is clean from a
+picture forced all-intra), and the QP map needs roi_enable
+(W5_CMD_ENC_SEQ_RC_PARAM bit 13) at sequence init and on a rate change;
+each CTU's QP counts relative to the average given in PARAM [6:1].
+
+V4L2_CID_WAVE5_REFRESH_STYLE picks how the refresh is coded:
+
+  FIRMWARE_ROWS  the firmware's refresh, as before (the default)
+  MAP_ROWS       the custom map, CTU rows from the top
+  MAP_SCATTERED  the custom map, CTUs spread over the picture by a fixed
+                 shuffle
+
+With a MAP style, V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD is the number
+of pictures over which the whole picture is refreshed (at most 120). When
+the stream starts the driver builds one map per picture of that cycle:
+the picture's share of CTUs forced to intra at refresh_qp (module
+parameter, -6), all others at refresh_qp_rest (+1). It turns the
+firmware's refresh off, sets constrained_intra_pred_flag so a refreshed
+CTU never predicts from stale pixels, and sets roi_enable. Each picture
+points the firmware at the next map; the cycle restarts with the picture
+after an IDR, so a client can count the position too.
+
+P1 bench, flight footage, two strips (10 and 9 CTU rows), 12 Mbit/s,
+refresh over 9 pictures (8 for the firmware's, its nearest):
+
+                 refreshed block   late decoder clean     Mbit/s
+                 fine detail       (top / bottom strip)
+  FIRMWARE_ROWS  -10.5 %           69 / 16 pictures       12.04
+  MAP_ROWS        -2.5 %           15-19 / 9              12.41
+  MAP_SCATTERED   -1.9 %           24-28 / 41-51          12.15
+
+Live at 60 fps, MAP_ROWS was clean after 9 pictures in both strips.
+
+Rate control with roi_enable (same bench): the CU-level rate control
+appears to stop. An all-zero map ran 13 % over the target, and the same
+encode without a map but with CU-level RC off 8 % over. An offset on
+part of the picture is absorbed: +1 on half of the CTUs, or on one
+quarter of every CTU, left the bitrate where it was. Only an offset on
+(nearly) all the other CTUs moves it, ~18 % per QP. Hence the +1 on all
+of them. Delivered Mbit/s (FIRMWARE_ROWS period 8 / 17 against MAP_ROWS
+over 9 / 30 pictures, waybeam's racing and endurance):
+
+  target   period 8   9 pictures   period 17   30 pictures
+   1        1.04       1.09         1.07        0.90
+   4        4.06       4.22         4.07        3.57
+  12       12.04      12.41        12.06       10.70
+  22       22.04      22.52        21.92       18.90
+
+The fine detail is higher with MAP_ROWS at every rate, at 30 pictures
+too: at 4 Mbit/s 0.81 against 0.39 with period 17, under which the top
+strip (10 rows) came out all-intra about every 10 pictures.
+
+Applied on top of the MissingLynk ml-kernel wave5 patches, 0001 and 0004.
+---
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-helper.c b/drivers/media/platform/chips-media/wave5/wave5-helper.c
+--- a/drivers/media/platform/chips-media/wave5/wave5-helper.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-helper.c
+@@ -64,6 +64,8 @@
+ 			wave5_vpu_dec_reset_framebuffer(inst, i);
+ 
+ 		wave5_vdi_free_dma_memory(inst->dev, &inst->bitstream_vbuf);
++		if (inst->refresh.maps.size)
++			wave5_vdi_free_dma_memory(inst->dev, &inst->refresh.maps);
+ 	}
+ 	v4l2_ctrl_handler_free(&inst->v4l2_ctrl_hdl);
+ 	if (inst->v4l2_fh.vdev) {
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-hw.c b/drivers/media/platform/chips-media/wave5/wave5-hw.c
+--- a/drivers/media/platform/chips-media/wave5/wave5-hw.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-hw.c
+@@ -1892,6 +1892,8 @@
+ 		reg_val |= (p_param->mb_level_rc_enable << 1);
+ 	else if (inst->std == W_HEVC_ENC)
+ 		reg_val |= (p_param->cu_level_rc_enable << 1);
++	if (inst->refresh.cycle)
++		reg_val |= W5_ENC_RC_PARAM_ROI_ENABLE;
+ 	vpu_write_reg(inst->dev, W5_CMD_ENC_SEQ_RC_PARAM, reg_val);
+ 
+ 	vpu_write_reg(inst->dev, W5_CMD_ENC_SEQ_RC_WEIGHT_PARAM,
+@@ -2031,6 +2033,8 @@
+ 			rc_param |= p_param->mb_level_rc_enable << 1;
+ 		else if (inst->std == W_HEVC_ENC)
+ 			rc_param |= p_param->cu_level_rc_enable << 1;
++		if (inst->refresh.cycle)
++			rc_param |= W5_ENC_RC_PARAM_ROI_ENABLE;
+ 
+ 		vpu_write_reg(inst->dev, W5_CMD_ENC_SEQ_RC_PARAM, rc_param);
+ 	}
+@@ -2519,8 +2523,20 @@
+ 	vpu_write_reg(inst->dev, W5_CMD_ENC_PIC_SRC_FORMAT, src_frame_format |
+ 		      (format_no << 3) | (justified << 5) | (PIC_SRC_ENDIANNESS_BIG_ENDIAN << 6));
+ 
+-	vpu_write_reg(inst->dev, W5_CMD_ENC_PIC_CUSTOM_MAP_OPTION_ADDR, 0);
+-	vpu_write_reg(inst->dev, W5_CMD_ENC_PIC_CUSTOM_MAP_OPTION_PARAM, 0);
++	if (inst->refresh.cycle) {
++		u32 k = inst->refresh.pos;
++
++		inst->refresh.pos = (k + 1) % inst->refresh.cycle;
++		vpu_write_reg(inst->dev, W5_CMD_ENC_PIC_CUSTOM_MAP_OPTION_ADDR,
++			      inst->refresh.maps.daddr + k * inst->refresh.map_stride);
++		vpu_write_reg(inst->dev, W5_CMD_ENC_PIC_CUSTOM_MAP_OPTION_PARAM,
++			      W5_CUSTOM_MAP_ROI_ENABLE |
++			      W5_CUSTOM_MAP_ROI_AVG_QP(WAVE5_REFRESH_AVG_QP) |
++			      W5_CUSTOM_MAP_MODE_ENABLE);
++	} else {
++		vpu_write_reg(inst->dev, W5_CMD_ENC_PIC_CUSTOM_MAP_OPTION_ADDR, 0);
++		vpu_write_reg(inst->dev, W5_CMD_ENC_PIC_CUSTOM_MAP_OPTION_PARAM, 0);
++	}
+ 	vpu_write_reg(inst->dev, W5_CMD_ENC_PIC_LONGTERM_PIC, 0);
+ 	vpu_write_reg(inst->dev, W5_CMD_ENC_PIC_WP_PIXEL_SIGMA_Y, 0);
+ 	vpu_write_reg(inst->dev, W5_CMD_ENC_PIC_WP_PIXEL_SIGMA_C, 0);
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-regdefine.h b/drivers/media/platform/chips-media/wave5/wave5-regdefine.h
+--- a/drivers/media/platform/chips-media/wave5/wave5-regdefine.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-regdefine.h
+@@ -552,6 +552,8 @@
+ #define W5_CMD_ENC_SEQ_RC_FRAME_RATE            (W5_REG_BASE + 0x150)
+ #define W5_CMD_ENC_SEQ_RC_TARGET_RATE           (W5_REG_BASE + 0x154)
+ #define W5_CMD_ENC_SEQ_RC_PARAM                 (W5_REG_BASE + 0x158)
++/* RC_PARAM bit 13: the per-CTU QP of the custom map is honoured (roi_enable) */
++#define W5_ENC_RC_PARAM_ROI_ENABLE              BIT(13)
+ #define W5_CMD_ENC_SEQ_RC_MIN_MAX_QP            (W5_REG_BASE + 0x15C)
+ #define W5_CMD_ENC_SEQ_RC_BIT_RATIO_LAYER_0_3   (W5_REG_BASE + 0x160)
+ #define W5_CMD_ENC_SEQ_RC_BIT_RATIO_LAYER_4_7   (W5_REG_BASE + 0x164)
+@@ -610,6 +612,10 @@
+ 
+ #define W5_CMD_ENC_PIC_CUSTOM_MAP_OPTION_PARAM  (W5_REG_BASE + 0x138)
+ #define W5_CMD_ENC_PIC_CUSTOM_MAP_OPTION_ADDR   (W5_REG_BASE + 0x13C)
++/* CUSTOM_MAP_OPTION_PARAM: bit 0 QP map on, [6:1] the map's average QP, bit 9 mode map on */
++#define W5_CUSTOM_MAP_ROI_ENABLE                BIT(0)
++#define W5_CUSTOM_MAP_ROI_AVG_QP(qp)            (((qp) & 0x3f) << 1)
++#define W5_CUSTOM_MAP_MODE_ENABLE               BIT(9)
+ #define W5_CMD_ENC_PIC_SRC_PIC_IDX              (W5_REG_BASE + 0x144)
+ #define W5_CMD_ENC_PIC_SRC_ADDR_Y               (W5_REG_BASE + 0x148)
+ #define W5_CMD_ENC_PIC_SRC_ADDR_U               (W5_REG_BASE + 0x14C)
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c b/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
+@@ -447,6 +447,28 @@
+ module_param(enc_job_timeout_ms, uint, 0644);
+ MODULE_PARM_DESC(enc_job_timeout_ms, "ms before an unanswered encode job is failed (0 disables)");
+ 
++/*
++ * Map-driven intra refresh: the QP offsets, against the QP rate control picks, of the CTUs
++ * refreshed in a picture and of all the others. A refreshed CTU coded at the frame QP comes
++ * out visibly softer than its inter-coded neighbours, which carry detail built up over many
++ * pictures; a P1 bench encode of flight footage at 12 Mbit/s measured 10.5 % less fine detail
++ * in the band with the firmware's row refresh and 2.4 % at -6 here.
++ *
++ * The QP map changes rate control (WAVE521C, firmware 329715, P1 bench): with roi_enable the
++ * CU-level rate control appears to stop (an all-zero map ran 13 % over the target, the same
++ * encode with CU-level RC off and no map 8 %), and an offset on only part of the picture is
++ * absorbed (+1 on every second CTU, or on one 32x32 quarter of each, left the bitrate where
++ * it was). Only an offset on (nearly) all the other CTUs moves the bitrate, about 18 % per
++ * QP. With +1, 1-22 Mbit/s targets came out 2-9 % over with a 9-picture refresh and 10-14 %
++ * under with a 30-picture one. Both are read when an instance opens.
++ */
++static int refresh_qp = -6;
++module_param(refresh_qp, int, 0644);
++MODULE_PARM_DESC(refresh_qp, "QP offset of the CTUs a map-driven refresh codes as intra");
++static int refresh_qp_rest = 1;
++module_param(refresh_qp_rest, int, 0644);
++MODULE_PARM_DESC(refresh_qp_rest, "QP offset of the other CTUs in a map-driven refresh");
++
+ /**
+  * wave5_vpu_enc_job_timeout - finish an encode job the firmware never completed.
+  *
+@@ -616,10 +638,15 @@
+ 		dst_buf->field = V4L2_FIELD_NONE;
+ 		if (enc_output_info.pic_type == PIC_TYPE_I) {
+ 			if (enc_output_info.enc_vcl_nut == 19 ||
+-			    enc_output_info.enc_vcl_nut == 20)
++			    enc_output_info.enc_vcl_nut == 20) {
+ 				dst_buf->flags |= V4L2_BUF_FLAG_KEYFRAME;
+-			else
++				/* The refresh cycle restarts with the picture after an IDR, so
++				 * every encoder of a picture and the client can count it alike
++				 * (one job at a time: the next picture is not queued yet). */
++				inst->refresh.pos = 0;
++			} else {
+ 				dst_buf->flags |= V4L2_BUF_FLAG_PFRAME;
++			}
+ 		} else if (enc_output_info.pic_type == PIC_TYPE_P) {
+ 			dst_buf->flags |= V4L2_BUF_FLAG_PFRAME;
+ 		} else if (enc_output_info.pic_type == PIC_TYPE_B) {
+@@ -1317,6 +1344,9 @@
+ 	case V4L2_CID_WAVE5_SFS_ROW_US:
+ 		inst->sfs_row_us = ctrl->val;
+ 		break;
++	case V4L2_CID_WAVE5_REFRESH_STYLE:
++		inst->refresh_style = ctrl->val;
++		break;
+ 	case V4L2_CID_MPEG_VIDEO_HEVC_LOSSLESS_CU:
+ 		inst->enc_param.lossless_enable = ctrl->val;
+ 		break;
+@@ -1520,6 +1550,23 @@
+ 	.step = 1,
+ };
+ 
++static const char * const wave5_refresh_style_menu[] = {
++	"Firmware Rows",
++	"Map Rows",
++	"Map Scattered",
++	NULL,
++};
++
++static const struct v4l2_ctrl_config wave5_refresh_style_ctrl = {
++	.ops = &wave5_vpu_enc_ctrl_ops,
++	.id = V4L2_CID_WAVE5_REFRESH_STYLE,
++	.name = "Intra Refresh Style",
++	.type = V4L2_CTRL_TYPE_MENU,
++	.max = V4L2_WAVE5_REFRESH_MAP_SCATTERED,
++	.def = V4L2_WAVE5_REFRESH_FIRMWARE_ROWS,
++	.qmenu = wave5_refresh_style_menu,
++};
++
+ static int wave5_vpu_enc_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
+ 				     unsigned int *num_planes, unsigned int sizes[],
+ 				     struct device *alloc_devs[])
+@@ -1571,6 +1618,128 @@
+ 	v4l2_m2m_buf_queue(m2m_ctx, vbuf);
+ }
+ 
++/* Refresh phase of every CTU: it is refreshed in the pictures whose map index is its phase. */
++static int wave5_refresh_phases(u8 *phase, u32 cols, u32 rows, u32 cycle, u32 style, u32 seed)
++{
++	u32 n = cols * rows, i;
++
++	if (style == V4L2_WAVE5_REFRESH_MAP_SCATTERED) {
++		/* A fixed shuffle; every phase gets the same number of CTUs, give or take one. */
++		u32 *order = kmalloc_array(n, sizeof(*order), GFP_KERNEL);
++
++		if (!order)
++			return -ENOMEM;
++		for (i = 0; i < n; i++)
++			order[i] = i;
++		for (i = n - 1; i > 0; i--) {
++			u32 j;
++
++			seed = seed * 1103515245 + 12345;
++			j = (seed >> 8) % (i + 1);
++			swap(order[i], order[j]);
++		}
++		for (i = 0; i < n; i++)
++			phase[order[i]] = i % cycle;
++		kfree(order);
++		return 0;
++	}
++	/* Rows from the top: whole CTU rows while the cycle is no longer than the picture
++	 * has rows, otherwise runs of CTUs in raster order, so each picture carries an
++	 * equal share. */
++	for (i = 0; i < n; i++)
++		phase[i] = cycle <= rows ? (i / cols) * cycle / rows : i * cycle / n;
++	return 0;
++}
++
++/* Map entry of one CTU: [1:0] the mode (2 = intra), [31:8] the QP of each 32x32 quarter. */
++static u64 wave5_refresh_ctu(u32 mode, int offset)
++{
++	u64 qp = clamp(WAVE5_REFRESH_AVG_QP + offset, 0, 51);
++
++	return mode | qp << 8 | qp << 14 | qp << 20 | qp << 26;
++}
++
++/* The map of picture @k: the CTUs of phase @k are forced to intra. */
++static void wave5_refresh_map(__le64 *map, const u8 *phase, u32 n, u32 k)
++{
++	u64 hit = wave5_refresh_ctu(2, refresh_qp), rest = wave5_refresh_ctu(0, refresh_qp_rest);
++	u32 i;
++
++	for (i = 0; i < n; i++)
++		map[i] = cpu_to_le64(phase[i] == k ? hit : rest);
++}
++
++/*
++ * Map-driven intra refresh. The firmware's own refresh (REFRESH_MODE_CTU_ROWS) sweeps a band of
++ * intra CTU rows that is visibly softer than the inter-coded picture around it, and with intra
++ * prediction from not yet refreshed neighbours a decoder that joined late needed 45-56 pictures
++ * to clean up the top strip of a live P1 stream (60 fps, two strips of 10 and 9 CTU rows).
++ * Instead the custom map of each picture forces one share of the CTUs to intra and moves the
++ * QP of every CTU (refresh_qp, refresh_qp_rest), and constrained intra prediction keeps the
++ * intra CTUs off unrefreshed pixels: the same live stream was clean in both strips after 9
++ * pictures, and the band's softness (bench) went from 10.5 % to 2.5 %.
++ *
++ * V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD is then the number of pictures over which the whole
++ * picture is refreshed, the control's documented meaning. Each picture's map is built here,
++ * once; wave5_vpu_encode() points the firmware at the next one and an IDR restarts the cycle.
++ * The QP map takes the sequence's roi_enable (W5_ENC_RC_PARAM_ROI_ENABLE).
++ */
++static int wave5_refresh_setup(struct vpu_instance *inst, struct enc_open_param *open_param)
++{
++	struct enc_wave_param *wp = &open_param->wave_param;
++	u32 cols = DIV_ROUND_UP(open_param->pic_width, 64);
++	u32 rows = DIV_ROUND_UP(open_param->pic_height, 64);
++	u32 n = cols * rows, cycle = inst->enc_param.intra_refresh_arg, k;
++	u8 *phase;
++	int ret;
++
++	if (inst->refresh.maps.size)
++		wave5_vdi_free_dma_memory(inst->dev, &inst->refresh.maps);
++	inst->refresh.cycle = 0;
++	if (inst->refresh_style == V4L2_WAVE5_REFRESH_FIRMWARE_ROWS ||
++	    !inst->enc_param.intra_refresh_mode || !cycle)
++		return 0;
++	if (cycle > WAVE5_REFRESH_MAX_CYCLE) {
++		dev_err(inst->dev->dev, "%s: refresh over %u pictures, at most %u\n",
++			__func__, cycle, WAVE5_REFRESH_MAX_CYCLE);
++		return -EINVAL;
++	}
++
++	phase = kmalloc(n, GFP_KERNEL);
++	if (!phase)
++		return -ENOMEM;
++	ret = wave5_refresh_phases(phase, cols, rows, cycle, inst->refresh_style,
++				   12345 + open_param->pic_width * 7 + open_param->pic_height);
++	if (ret) {
++		kfree(phase);
++		return ret;
++	}
++
++	inst->refresh.map_stride = PAGE_ALIGN(n * sizeof(u64));
++	inst->refresh.maps.size = inst->refresh.map_stride * cycle;
++	ret = wave5_vdi_allocate_dma_memory(inst->dev, &inst->refresh.maps);
++	if (ret) {
++		inst->refresh.maps.size = 0;
++		kfree(phase);
++		return ret;
++	}
++	for (k = 0; k < cycle; k++)
++		wave5_refresh_map(inst->refresh.maps.vaddr + k * inst->refresh.map_stride,
++				  phase, n, k);
++	kfree(phase);
++
++	wp->intra_refresh_mode = 0;
++	wp->intra_refresh_arg = 0;
++	wp->const_intra_pred_flag = 1;
++	inst->refresh.cycle = cycle;
++	inst->refresh.pos = 0;
++	dev_info(inst->dev->dev, "%s: inst %d refresh by map, %s over %u pictures, %ux%u CTUs, QP %+d/%+d\n",
++		 __func__, inst->id,
++		 inst->refresh_style == V4L2_WAVE5_REFRESH_MAP_SCATTERED ? "scattered" : "rows",
++		 cycle, cols, rows, refresh_qp, refresh_qp_rest);
++	return 0;
++}
++
+ static int wave5_set_enc_openparam(struct enc_open_param *open_param,
+ 				   struct vpu_instance *inst)
+ {
+@@ -1723,7 +1892,7 @@
+ 	}
+ 	open_param->wave_param.forced_idr_header_enable = input.forced_idr_header_enable;
+ 
+-	return 0;
++	return wave5_refresh_setup(inst, open_param);
+ }
+ 
+ static int initialize_sequence(struct vpu_instance *inst)
+@@ -2294,6 +2463,7 @@
+ 			  V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0, 0, 0, 0);
+ 	v4l2_ctrl_new_custom(v4l2_ctrl_hdl, &wave5_sfs_start_ctrl, NULL);
+ 	v4l2_ctrl_new_custom(v4l2_ctrl_hdl, &wave5_sfs_row_ctrl, NULL);
++	v4l2_ctrl_new_custom(v4l2_ctrl_hdl, &wave5_refresh_style_ctrl, NULL);
+ 
+ 	if (v4l2_ctrl_hdl->error) {
+ 		ret = -ENODEV;
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -806,6 +806,24 @@
+  */
+ #define WAVE5_SFS_SLOTS 5
+ 
++/*
++ * Map-driven intra refresh (V4L2_CID_WAVE5_REFRESH_STYLE other than firmware rows): one
++ * custom map per picture of the refresh cycle, built when the instance opens. The maps are
++ * written around WAVE5_REFRESH_AVG_QP, which the firmware is given as their average QP; only
++ * each CTU's difference from it counts (maps flat at 30 and at 40, each with its own average,
++ * encode identically). The longest cycle is WAVE5_REFRESH_MAX_CYCLE pictures, a map (a page
++ * or more) each.
++ */
++#define WAVE5_REFRESH_AVG_QP	30
++#define WAVE5_REFRESH_MAX_CYCLE	120
++
++struct wave5_refresh {
++	u32 cycle;		/* pictures per full refresh, 0 = off */
++	u32 pos;		/* map of the next picture; 0 after every IDR */
++	u32 map_stride;		/* bytes between two maps */
++	struct vpu_buf maps;	/* the cycle's maps, back to back */
++};
++
+ struct wave5_sfs {
+ 	bool on;		/* latched at stream start */
+ 	s32 start_us;
+@@ -887,6 +905,8 @@
+ 	s32 sfs_start_us;           /* V4L2_CID_WAVE5_SFS_START_US */
+ 	u32 sfs_row_us;             /* V4L2_CID_WAVE5_SFS_ROW_US, 0 = off */
+ 	struct wave5_sfs sfs;
++	u32 refresh_style;          /* V4L2_CID_WAVE5_REFRESH_STYLE */
++	struct wave5_refresh refresh;
+ 
+ 	unsigned int min_src_buf_count;
+ 	unsigned int rot_angle;
+diff --git a/include/uapi/linux/v4l2-controls.h b/include/uapi/linux/v4l2-controls.h
+--- a/include/uapi/linux/v4l2-controls.h
++++ b/include/uapi/linux/v4l2-controls.h
+@@ -242,6 +242,22 @@
+  */
+ #define V4L2_CID_WAVE5_SFS_START_US		(V4L2_CID_USER_WAVE5_BASE + 0)
+ #define V4L2_CID_WAVE5_SFS_ROW_US		(V4L2_CID_USER_WAVE5_BASE + 1)
++/*
++ * How the encoder's cyclic intra refresh (V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD) is coded.
++ * FIRMWARE_ROWS is the firmware's own refresh of CTU rows, rows / period of them per picture.
++ * The MAP styles drive the refresh through the per-picture custom map, with the period the
++ * number of pictures over which the whole picture is refreshed: the refreshed CTUs are coded
++ * finer and the rest slightly coarser, and intra prediction is constrained, so the refresh
++ * is less visible and a decoder that joined late heals within the period. MAP_ROWS refreshes
++ * CTU rows from the top, MAP_SCATTERED CTUs spread over the picture. Latched when the stream
++ * starts.
++ */
++#define V4L2_CID_WAVE5_REFRESH_STYLE		(V4L2_CID_USER_WAVE5_BASE + 2)
++enum v4l2_wave5_refresh_style {
++	V4L2_WAVE5_REFRESH_FIRMWARE_ROWS	= 0,
++	V4L2_WAVE5_REFRESH_MAP_ROWS		= 1,
++	V4L2_WAVE5_REFRESH_MAP_SCATTERED	= 2,
++};
+ 
+ /* MPEG-class control IDs */
+ /* The MPEG controls are applicable to all codec controls
