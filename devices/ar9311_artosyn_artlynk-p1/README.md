@@ -184,8 +184,8 @@ Working (hardware-tested, RAM boot):
   23.9 / 23.5 / 24.2 ms, while at 0 the strips ran 5-10 QP apart and the
   seam showed plainly. A developer row on the goggles' Drone -> Camera ->
   Video page
-- refresh style (waybeam 0.102.0 `video0.refreshStyle`, `classic` by
-  default): `rows` drives the intra refresh through wave5's per-picture
+- refresh style (waybeam 0.102.0 `video0.refreshStyle`, `auto` by default:
+  `scattered` with racing, `classic` otherwise): `rows` drives the intra refresh through wave5's per-picture
   custom map (`ml-kernel-patches/0013`) instead of the firmware's band of
   intra rows. Refreshed CTUs are coded 6 QP finer, the rest 1 QP coarser,
   with constrained intra prediction, over the resilience preset's heal
@@ -193,8 +193,12 @@ Working (hardware-tested, RAM boot):
   flight footage, 12 Mbit/s: a refreshed block loses 2.5 % of its detail
   instead of 10.5 % (the visible "wave"), and a decoder that joined late is
   clean after 15-19 pictures instead of 69 in the top strip (live: 7-10
-  against 45-56). `scattered` spreads the CTUs over the picture, for tests. A
-  developer row on the goggles' Drone -> Camera -> Video page
+  against 45-56). `scattered` spreads the CTUs over the picture. In a flight
+  (12-02, racing) a refreshed block lost 0.5-1.5 % of its detail with
+  `scattered`, spread out, against 1.4-2.6 % in a band with `rows` and
+  5-9.5 % with `classic`; a decoder that joined late was clean after a
+  median of 39 pictures (`rows` 15.5, `classic` ~78). The pilot picked
+  `scattered`. A developer row on the goggles' Drone -> Camera -> Video page
 - bind button and status LED; msposd OSD forwarding with the SoC temperature
 
 - `S65ar8030-transport-tx stop`/`restart`: lifecycled and ar8030d are
