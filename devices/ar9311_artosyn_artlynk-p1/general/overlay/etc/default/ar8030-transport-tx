@@ -16,9 +16,12 @@
 # 250 -> 125 kbps at 60 -> 30 -> 15 fps, where the link cannot carry the
 # floor (narrow bandwidth, the lowest MCS) -- instead of a queue that grows
 # by seconds. Stock SinYine cuts its frame rate the same way at low MCS.
-# Not the Ascent's -F/-S: the ar9311 backend has no ROI (focus mode) and no
-# timing sidecar.
-AR8030_TRANSPORT_TX_ARGS="-C pi -n 500 -D 4"
+# -F 3000: focus mode below 3 Mbit/s, as on the Ascent: waybeam's fpv.roi*
+# (0.103.0), the centre sharper and the edges coarser through wave5's
+# refresh map (ml-kernel-patches 0014), with the bitrate held at the target;
+# it needs a map refresh style (racing with refreshStyle auto).
+# Not the Ascent's -S: the ar9311 backend has no timing sidecar.
+AR8030_TRANSPORT_TX_ARGS="-C pi -n 500 -D 4 -F 3000"
 
 # AR8030 reset: GPIO23 (bank1 line0), active low. Only drivable through the
 # artosyn_gpio driver (loaded from /etc/modules): its direction register is

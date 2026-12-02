@@ -199,6 +199,15 @@ Working (hardware-tested, RAM boot):
   5-9.5 % with `classic`; a decoder that joined late was clean after a
   median of 39 pictures (`rows` 15.5, `classic` ~78). The pilot picked
   `scattered`. A developer row on the goggles' Drone -> Camera -> Video page
+- focus mode below 3 Mbit/s (tx `-F 3000`, waybeam 0.103.0 `fpv.roi*`), as
+  on the Ascent: the same centre band, as QP offsets per 32-pixel column in
+  the refresh map (`ml-kernel-patches/0014`). wave5's rate control does not
+  make up for the offsets, so waybeam shifts them until their bits average
+  out (`roiQp -20`: edges +14, ring +4, centre -6) and trims the bitrate
+  while focus is on. Bench, flight footage, `scattered`: 63 / 31 / 20 %
+  more detail in the centre at 1 / 2 / 3 Mbit/s. Live, it settled within
+  ~3 s at 2.00 +- 0.02 Mbit/s against a 2 Mbit/s target. Needs a map
+  refresh style, so racing (refresh style `auto`).
 - bind button and status LED; msposd OSD forwarding with the SoC temperature
 
 - `S65ar8030-transport-tx stop`/`restart`: lifecycled and ar8030d are

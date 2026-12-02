@@ -1,0 +1,275 @@
+From: Henk Wiedig <hwiedig@googlemail.com>
+Subject: [PATCH] media: wave5: map-driven intra refresh
+Subject: [PATCH] media: wave5: focus QP offsets in the refresh map
+
+V4L2_CID_WAVE5_FOCUS_QP takes 64 QP offsets, one per 32-pixel column of
+the picture from the left. The driver adds them to the custom map of a
+MAP refresh style (patch 0013): each CTU gives its left half's offset to
+the top-left and bottom-left 32x32 quarters, and its right half's to the
+other two (z-order). All 0 is off. Without a MAP style the offsets do
+nothing.
+
+The control can be set while streaming. The driver then rebuilds the
+cycle's maps before the next picture, in place: an entry is one store, so
+a picture that reads a map half rewritten gets old and new QPs, never
+another mode. The phase table is kept for this.
+
+It is for a client's focus mode: a centre that keeps its detail at a low
+bitrate while the edges pay for it, as with the region QPs of other
+encoders (waybeam fpv.roi*).
+
+P1 bench, flight footage, MAP_SCATTERED over 9 pictures, two strips:
+
+- +12 on every odd column: fine detail 0.54 in even columns against 0.44
+  in odd ones, and the same in even and odd 32-line rows.
+- Set at picture 150 and cleared at 330 of a stream at 2 Mbit/s: edge
+  detail 0.50 -> 0.32 and centre 0.49 -> 0.60 from picture 151, and back
+  from 331.
+
+The firmware's rate control does not make up for the offsets. Centre
+detail is that of the middle 40 % of the width.
+
+  target Mbit/s                          1       2       3       6
+  no offsets, delivered                  1.10    2.12    3.13    6.19
+  edges +20, ring +10, centre 0          0.75    1.12    1.41    2.15
+  edges +14, ring +4, centre -6          1.49    2.22    2.84
+  centre detail, none -> +14/+4/-6      +63 %   +31 %   +20 %
+
+The second set is the first shifted so that 2^(-offset/6) averages 1
+over the width. A client that needs the target kept trims the bitrate on
+top (waybeam does).
+
+Applied on top of 0013-media-wave5-map-driven-intra-refresh.
+---
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-helper.c b/drivers/media/platform/chips-media/wave5/wave5-helper.c
+--- a/drivers/media/platform/chips-media/wave5/wave5-helper.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-helper.c
+@@ -67,6 +67,8 @@
+ 		if (inst->refresh.maps.size)
+ 			wave5_vdi_free_dma_memory(inst->dev, &inst->refresh.maps);
+ 	}
++	kfree(inst->refresh.phase);
++	inst->refresh.phase = NULL;
+ 	v4l2_ctrl_handler_free(&inst->v4l2_ctrl_hdl);
+ 	if (inst->v4l2_fh.vdev) {
+ 		v4l2_fh_del(&inst->v4l2_fh, filp);
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c b/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
+@@ -265,6 +265,8 @@
+ 	return to_vb2_v4l2_buffer(vb);
+ }
+ 
++static void wave5_refresh_build(struct vpu_instance *inst);
++
+ static int start_encode(struct vpu_instance *inst, u32 *fail_res)
+ {
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
+@@ -380,6 +382,10 @@
+ 		pic_param.src_idx = wave5_sfs_slot(inst, src_buf->vb2_buf.index);
+ 	}
+ 
++	/* the focus offsets changed: the maps are rebuilt between two pictures */
++	if (inst->refresh.cycle && smp_load_acquire(&inst->focus_dirty))
++		wave5_refresh_build(inst);
++
+ 	pic_param.source_frame = &frame_buf;
+ 	pic_param.code_option.implicit_header_encode = 1;
+ 	pic_param.code_option.encode_aud = inst->encode_aud;
+@@ -1347,6 +1353,15 @@
+ 	case V4L2_CID_WAVE5_REFRESH_STYLE:
+ 		inst->refresh_style = ctrl->val;
+ 		break;
++	case V4L2_CID_WAVE5_FOCUS_QP: {
++		u32 i;
++
++		for (i = 0; i < WAVE5_FOCUS_COLUMNS; i++)
++			inst->focus_qp[i] = ctrl->p_new.p_s32[i];
++		/* start_encode() rebuilds the maps before the next picture */
++		smp_store_release(&inst->focus_dirty, true);
++		break;
++	}
+ 	case V4L2_CID_MPEG_VIDEO_HEVC_LOSSLESS_CU:
+ 		inst->enc_param.lossless_enable = ctrl->val;
+ 		break;
+@@ -1567,6 +1582,18 @@
+ 	.qmenu = wave5_refresh_style_menu,
+ };
+ 
++static const struct v4l2_ctrl_config wave5_focus_qp_ctrl = {
++	.ops = &wave5_vpu_enc_ctrl_ops,
++	.id = V4L2_CID_WAVE5_FOCUS_QP,
++	.name = "Focus QP Offsets",
++	.type = V4L2_CTRL_TYPE_INTEGER,
++	.min = -51,
++	.max = 51,
++	.step = 1,
++	.def = 0,
++	.dims = { V4L2_WAVE5_FOCUS_COLUMNS },
++};
++
+ static int wave5_vpu_enc_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
+ 				     unsigned int *num_planes, unsigned int sizes[],
+ 				     struct device *alloc_devs[])
+@@ -1651,22 +1678,51 @@
+ 	return 0;
+ }
+ 
+-/* Map entry of one CTU: [1:0] the mode (2 = intra), [31:8] the QP of each 32x32 quarter. */
+-static u64 wave5_refresh_ctu(u32 mode, int offset)
++/*
++ * Map entry of one CTU: [1:0] the mode (2 = intra), [31:8] the QP of each 32x32 quarter in
++ * z-order (top left, top right, bottom left, bottom right), here by the left and right half.
++ */
++static u64 wave5_refresh_ctu(u32 mode, int left, int right)
+ {
+-	u64 qp = clamp(WAVE5_REFRESH_AVG_QP + offset, 0, 51);
++	u64 l = clamp(WAVE5_REFRESH_AVG_QP + left, 0, 51);
++	u64 r = clamp(WAVE5_REFRESH_AVG_QP + right, 0, 51);
++
++	return mode | l << 8 | r << 14 | l << 20 | r << 26;
++}
+ 
+-	return mode | qp << 8 | qp << 14 | qp << 20 | qp << 26;
++static int wave5_focus_qp(struct vpu_instance *inst, u32 col)
++{
++	return col < WAVE5_FOCUS_COLUMNS ? inst->focus_qp[col] : 0;
+ }
+ 
+-/* The map of picture @k: the CTUs of phase @k are forced to intra. */
+-static void wave5_refresh_map(__le64 *map, const u8 *phase, u32 n, u32 k)
++/*
++ * The map of picture @k: the CTUs of phase @k are forced to intra, and each 32-pixel column
++ * gets its focus offset on top. Rewritten in place while streaming: an entry is one store,
++ * and a picture that reads a map half rewritten gets old and new QPs, never another mode.
++ */
++static void wave5_refresh_map(struct vpu_instance *inst, u32 k)
+ {
+-	u64 hit = wave5_refresh_ctu(2, refresh_qp), rest = wave5_refresh_ctu(0, refresh_qp_rest);
++	struct wave5_refresh *r = &inst->refresh;
++	__le64 *map = r->maps.vaddr + k * r->map_stride;
+ 	u32 i;
+ 
+-	for (i = 0; i < n; i++)
+-		map[i] = cpu_to_le64(phase[i] == k ? hit : rest);
++	for (i = 0; i < r->cols * r->rows; i++) {
++		u32 c = 2 * (i % r->cols);
++		bool hit = r->phase[i] == k;
++		int qp = hit ? refresh_qp : refresh_qp_rest;
++
++		WRITE_ONCE(map[i], cpu_to_le64(wave5_refresh_ctu(hit ? 2 : 0,
++				qp + wave5_focus_qp(inst, c), qp + wave5_focus_qp(inst, c + 1))));
++	}
++}
++
++static void wave5_refresh_build(struct vpu_instance *inst)
++{
++	u32 k;
++
++	WRITE_ONCE(inst->focus_dirty, false);
++	for (k = 0; k < inst->refresh.cycle; k++)
++		wave5_refresh_map(inst, k);
+ }
+ 
+ /*
+@@ -1681,7 +1737,8 @@
+  *
+  * V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD is then the number of pictures over which the whole
+  * picture is refreshed, the control's documented meaning. Each picture's map is built here,
+- * once; wave5_vpu_encode() points the firmware at the next one and an IDR restarts the cycle.
++ * and again before the next picture when V4L2_CID_WAVE5_FOCUS_QP changes; wave5_vpu_encode()
++ * points the firmware at the next one and an IDR restarts the cycle.
+  * The QP map takes the sequence's roi_enable (W5_ENC_RC_PARAM_ROI_ENABLE).
+  */
+ static int wave5_refresh_setup(struct vpu_instance *inst, struct enc_open_param *open_param)
+@@ -1689,12 +1746,14 @@
+ 	struct enc_wave_param *wp = &open_param->wave_param;
+ 	u32 cols = DIV_ROUND_UP(open_param->pic_width, 64);
+ 	u32 rows = DIV_ROUND_UP(open_param->pic_height, 64);
+-	u32 n = cols * rows, cycle = inst->enc_param.intra_refresh_arg, k;
++	u32 n = cols * rows, cycle = inst->enc_param.intra_refresh_arg;
+ 	u8 *phase;
+ 	int ret;
+ 
+ 	if (inst->refresh.maps.size)
+ 		wave5_vdi_free_dma_memory(inst->dev, &inst->refresh.maps);
++	kfree(inst->refresh.phase);
++	inst->refresh.phase = NULL;
+ 	inst->refresh.cycle = 0;
+ 	if (inst->refresh_style == V4L2_WAVE5_REFRESH_FIRMWARE_ROWS ||
+ 	    !inst->enc_param.intra_refresh_mode || !cycle)
+@@ -1723,15 +1782,15 @@
+ 		kfree(phase);
+ 		return ret;
+ 	}
+-	for (k = 0; k < cycle; k++)
+-		wave5_refresh_map(inst->refresh.maps.vaddr + k * inst->refresh.map_stride,
+-				  phase, n, k);
+-	kfree(phase);
++	inst->refresh.phase = phase;
++	inst->refresh.cols = cols;
++	inst->refresh.rows = rows;
++	inst->refresh.cycle = cycle;
++	wave5_refresh_build(inst);
+ 
+ 	wp->intra_refresh_mode = 0;
+ 	wp->intra_refresh_arg = 0;
+ 	wp->const_intra_pred_flag = 1;
+-	inst->refresh.cycle = cycle;
+ 	inst->refresh.pos = 0;
+ 	dev_info(inst->dev->dev, "%s: inst %d refresh by map, %s over %u pictures, %ux%u CTUs, QP %+d/%+d\n",
+ 		 __func__, inst->id,
+@@ -2464,6 +2523,8 @@
+ 	v4l2_ctrl_new_custom(v4l2_ctrl_hdl, &wave5_sfs_start_ctrl, NULL);
+ 	v4l2_ctrl_new_custom(v4l2_ctrl_hdl, &wave5_sfs_row_ctrl, NULL);
+ 	v4l2_ctrl_new_custom(v4l2_ctrl_hdl, &wave5_refresh_style_ctrl, NULL);
++	BUILD_BUG_ON(WAVE5_FOCUS_COLUMNS != V4L2_WAVE5_FOCUS_COLUMNS);
++	v4l2_ctrl_new_custom(v4l2_ctrl_hdl, &wave5_focus_qp_ctrl, NULL);
+ 
+ 	if (v4l2_ctrl_hdl->error) {
+ 		ret = -ENODEV;
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -822,8 +822,13 @@
+ 	u32 pos;		/* map of the next picture; 0 after every IDR */
+ 	u32 map_stride;		/* bytes between two maps */
+ 	struct vpu_buf maps;	/* the cycle's maps, back to back */
++	u32 cols, rows;		/* the picture's CTUs */
++	u8 *phase;		/* refresh phase of every CTU, kept to rebuild the maps */
+ };
+ 
++/* V4L2_CID_WAVE5_FOCUS_QP: a QP offset per 32-pixel column, added to the refresh maps */
++#define WAVE5_FOCUS_COLUMNS	64
++
+ struct wave5_sfs {
+ 	bool on;		/* latched at stream start */
+ 	s32 start_us;
+@@ -907,6 +912,8 @@
+ 	struct wave5_sfs sfs;
+ 	u32 refresh_style;          /* V4L2_CID_WAVE5_REFRESH_STYLE */
+ 	struct wave5_refresh refresh;
++	s8 focus_qp[WAVE5_FOCUS_COLUMNS];	/* V4L2_CID_WAVE5_FOCUS_QP */
++	bool focus_dirty;		/* focus_qp changed: rebuild the refresh maps */
+ 
+ 	unsigned int min_src_buf_count;
+ 	unsigned int rot_angle;
+diff --git a/include/uapi/linux/v4l2-controls.h b/include/uapi/linux/v4l2-controls.h
+--- a/include/uapi/linux/v4l2-controls.h
++++ b/include/uapi/linux/v4l2-controls.h
+@@ -258,6 +258,15 @@
+ 	V4L2_WAVE5_REFRESH_MAP_ROWS		= 1,
+ 	V4L2_WAVE5_REFRESH_MAP_SCATTERED	= 2,
+ };
++/*
++ * Focus: a QP offset for each 32-pixel column of the picture, from the left, added to the
++ * custom map of a MAP refresh style (V4L2_CID_WAVE5_REFRESH_STYLE), so the centre keeps its
++ * detail while the edges pay for it. It can be set while streaming and takes effect from the
++ * next picture; all 0 is off. Columns past the picture's width are ignored. Without a MAP
++ * refresh style it does nothing.
++ */
++#define V4L2_CID_WAVE5_FOCUS_QP			(V4L2_CID_USER_WAVE5_BASE + 3)
++#define V4L2_WAVE5_FOCUS_COLUMNS		64
+ 
+ /* MPEG-class control IDs */
+ /* The MPEG controls are applicable to all codec controls
