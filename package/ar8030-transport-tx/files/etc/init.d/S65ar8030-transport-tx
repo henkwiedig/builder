@@ -78,6 +78,26 @@ test -r /etc/default/ar8030-transport-tx && . /etc/default/ar8030-transport-tx
 MODULE="artosyn_drv"
 FW_NAME="ar8030/ar8030.img"
 CFG_NAME="ar8030/ar8030.json"
+# AR8030_FIRMWARE (/etc/default): the radio firmware -- stock (default,
+# FW_NAME above) or open8030 (/lib/firmware/ar8030/open8030.img, package
+# open8030-firmware; set the ground to open8030 too). Open8030 gets
+# ar8030/open8030.json, written by ar8030-lifecycled --write-open8030-cfg
+# from CFG_NAME (the values its config parser requires) before every load:
+# CFG_NAME keeps the pairing for both firmwares. Its ar_net0 socket is a
+# plain stream one (it has no datagram sockets), sized for its small ports
+# (4 KiB TX, 8 KiB RX), and lifecycled leaves the video bandwidth and the
+# frame structure to the ground, whose chip sets them there.
+O8030_FW_NAME="ar8030/open8030.img"
+O8030_CFG_NAME="ar8030/open8030.json"
+FIRMWARE=stock
+if [ "$AR8030_FIRMWARE" = open8030 ]; then
+	if [ -f "/lib/firmware/$O8030_FW_NAME" ]; then
+		FIRMWARE=open8030
+	else
+		logger -t ar8030-transport-tx "AR8030_FIRMWARE=open8030 but no /lib/firmware/$O8030_FW_NAME: running stock"
+	fi
+fi
+
 # 1 = INTF_TYPE_SDIO (/dev/artosyn_sdio) -- the only interface this
 # module implements. INTF_TYPE_DRV (3, /dev/ar_mdev<N>) has no kernel-side
 # counterpart left to open at all (see package/ar8030/Config.in).
@@ -173,15 +193,40 @@ wait_stale_card() {
 	logger -t ar8030-transport-tx "old SDIO card still there ${STALE_CARD_WAIT_S}s after the chip reset, loading the module anyway"
 }
 
+# Open8030's config from the stock one; falls back to stock for this start
+# when there is none.
+o8030_cfg() {
+	[ "$FIRMWARE" = open8030 ] || return 0
+	# an older lifecycled would take the option for a daemon start
+	if ! "$LIFECYCLED" --help 2>&1 | grep -q -- --write-open8030-cfg; then
+		logger -t ar8030-transport-tx "$LIFECYCLED has no --write-open8030-cfg: running stock"
+		FIRMWARE=stock
+		return 0
+	fi
+	"$LIFECYCLED" --cfg-path "/lib/firmware/$CFG_NAME" --write-open8030-cfg "/lib/firmware/$O8030_CFG_NAME" 2>&1 |
+		logger -t ar8030-transport-tx
+	[ -f "/lib/firmware/$O8030_CFG_NAME" ] && return 0
+	logger -t ar8030-transport-tx "no /lib/firmware/$O8030_CFG_NAME: running stock"
+	FIRMWARE=stock
+}
+
 load_module() {
 	reset_chip
 	wait_stale_card
 	echo -n "/lib/firmware" > /sys/module/firmware_class/parameters/path
+	o8030_cfg
+	fw=$FW_NAME cfg=$CFG_NAME extra=""
+	if [ "$FIRMWARE" = open8030 ]; then
+		fw=$O8030_FW_NAME cfg=$O8030_CFG_NAME
+		extra="net_datagram=0 net_tx_buf=4096 net_rx_buf=8192"
+	fi
 	args=""
-	[ -f "/lib/firmware/$FW_NAME" ] && args="$args fw_name=$FW_NAME"
-	[ -f "/lib/firmware/$CFG_NAME" ] && args="$args cfg_name=$CFG_NAME"
-	# AR8030_MODULE_ARGS (/etc/default): extra artosyn_drv parameters.
-	modprobe "$MODULE" $args $AR8030_MODULE_ARGS || return 1
+	[ -f "/lib/firmware/$fw" ] && args="$args fw_name=$fw"
+	[ -f "/lib/firmware/$cfg" ] && args="$args cfg_name=$cfg"
+	# AR8030_MODULE_ARGS (/etc/default): extra artosyn_drv parameters (after
+	# the firmware's, so they win).
+	modprobe "$MODULE" $args $extra $AR8030_MODULE_ARGS || return 1
+	logger -t ar8030-transport-tx "radio firmware: $FIRMWARE ($fw)"
 }
 
 # ar8030d must not open /dev/artosyn_sdio until the chip runs its RTOS
@@ -264,6 +309,7 @@ start_lifecycled() {
 		--hook-dir /etc/ar8030/hooks.d \
 		--cfg-path "/lib/firmware/$CFG_NAME" \
 		--default-bandwidth 20 \
+		$([ "$FIRMWARE" = open8030 ] && echo --firmware open8030) \
 		$AR8030_LIFECYCLED_ARGS
 }
 

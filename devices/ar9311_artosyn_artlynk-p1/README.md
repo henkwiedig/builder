@@ -439,3 +439,24 @@ with the shortest timeout of at least a second (1.4 s), which comes back
 every time, also with every CPU stopped as in the restart path. An image
 without the patch still hangs on its own reboot, so the first update from
 one needs a power cycle.
+
+### Open8030 (switchable radio firmware)
+
+The image also carries Open8030 (an open AR8030 radio firmware, MIT, built from
+source: package/open8030-firmware) as `/lib/firmware/ar8030/open8030.img`.
+`AR8030_FIRMWARE="open8030"` in `/etc/default/ar8030-transport-tx` selects it
+at the next start of `S65ar8030-transport-tx` (or a reboot); `stock` goes back.
+Set the goggles the same way (their `/etc/default/ar8030`). Under Open8030:
+
+- the goggles set the video bandwidth (5-40 MHz) and the frame structure (0 or
+  2; no mode 1). The air unit's lifecycled sets neither and answers 409 for
+  them; the goggles' menu rows go to the goggles
+- the chip loads `open8030.json`, which S65 writes from `ar8030.json` before
+  every start (`ar8030-lifecycled --write-open8030-cfg`: the values Open8030's
+  parser requires). Pairing stays in `ar8030.json`, for both firmwares
+- ar_net0 runs on a plain stream socket (Open8030 has no datagram sockets) with
+  4/8 KiB buffers, the size of its small ports
+- bench, P1 + VR04 (ar8030-transport `tools/open8030-trial`): video and channel
+  changes as on stock; MCS 12 carries 25.9 Mbit/s in frame mode 0 and 31.4 in
+  mode 2, against 36.7 on stock (mode 1); capture -> goggles ~2 ms slower;
+  ar_net0 slower for large packets. Not flown yet

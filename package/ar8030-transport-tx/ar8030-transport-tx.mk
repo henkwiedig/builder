@@ -14,7 +14,10 @@
 #       >> $(O)/local.mk
 #
 # or as a plain environment variable to builder.sh/make.
-AR8030_TRANSPORT_TX_VERSION = 0ab36591d2a5e16dbf0742ae2a50e43feb8558e3
+# ar8030-transport's open8030 branch (lifecycled --firmware open8030 and
+# --write-open8030-cfg, artosyn_drv net_datagram): not pushed yet, build with
+# AR8030_TRANSPORT_TX_OVERRIDE_SRCDIR (see above) until it is.
+AR8030_TRANSPORT_TX_VERSION = b68e34fa5c38aa62ed5c18d212b01f9da65c1402
 AR8030_TRANSPORT_TX_SITE = https://github.com/henkwiedig/ar8030-transport.git
 AR8030_TRANSPORT_TX_SITE_METHOD = git
 AR8030_TRANSPORT_TX_LICENSE = MIT

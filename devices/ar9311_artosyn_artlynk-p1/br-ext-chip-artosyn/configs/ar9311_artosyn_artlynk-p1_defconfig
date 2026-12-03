@@ -100,6 +100,10 @@ BR2_PACKAGE_AR8030_PAIR_TOOL=y
 BR2_PACKAGE_AR8030_TOOLS=y
 BR2_PACKAGE_AR8030_TUNTAP=y
 BR2_PACKAGE_AR8030_TRANSPORT_TX=y
+# Open8030 next to the stock radio firmware, off until AR8030_FIRMWARE=open8030
+# (/etc/default/ar8030-transport-tx).
+BR2_PACKAGE_OPEN8030_FIRMWARE=y
+BR2_PACKAGE_OPEN8030_FIRMWARE_PROFILE="betafpv-p1-air"
 # Video: waybeam's ar9311 backend (NT99235 or SC231AI V4L2 camera -> wave5 H.265 ->
 # frame-shm://venc_frames, which ar8030-transport-tx sends over the link),
 # pinned in package/waybeam/waybeam.mk.
