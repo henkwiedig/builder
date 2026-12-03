@@ -227,6 +227,8 @@ load_module() {
 	# the firmware's, so they win).
 	modprobe "$MODULE" $args $extra $AR8030_MODULE_ARGS || return 1
 	logger -t ar8030-transport-tx "radio firmware: $FIRMWARE ($fw)"
+	# what runs, for the goggles' ar8030-firmware (switches both units)
+	echo "$FIRMWARE" > /run/ar8030.firmware
 }
 
 # ar8030d must not open /dev/artosyn_sdio until the chip runs its RTOS
