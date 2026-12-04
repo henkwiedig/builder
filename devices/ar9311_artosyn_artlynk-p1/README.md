@@ -207,7 +207,9 @@ Working (hardware-tested, RAM boot):
   while focus is on. Bench, flight footage, `scattered`: 63 / 31 / 20 %
   more detail in the centre at 1 / 2 / 3 Mbit/s. Live, it settled within
   ~3 s at 2.00 +- 0.02 Mbit/s against a 2 Mbit/s target. Needs a map
-  refresh style, so racing (refresh style `auto`).
+  refresh style, so racing (refresh style `auto`). On by default; a
+  developer switch on the goggles' Drone -> Camera -> Video page (Focus
+  Mode) turns it off (`fpv.roiQp` 0, saved) and on again (-20)
 - bind button and status LED; msposd OSD forwarding with the SoC temperature
 
 - `S65ar8030-transport-tx stop`/`restart`: lifecycled and ar8030d are
