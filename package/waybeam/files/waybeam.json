@@ -14,7 +14,7 @@
     "maxFramePct": 150,
     "gopSize": 1.0,
     "sliceCount": 3,
-    "sliceOutput": true,
+    "lowLatency": true,
     "resilience": "racing",
     "intraRefreshQp": 0,
     "framing": "off"

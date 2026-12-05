@@ -23,7 +23,7 @@
 # first sync are invisible to subsequent builds until you force a fresh
 # sync with `make waybeam-dirclean` (or `make waybeam-rsync`) first.
 #
-WAYBEAM_VERSION = 914c334d31e62d8cc4105ee169bd8cfb84f9486a
+WAYBEAM_VERSION = c16b6099904ae22afefa522972de41be59cf0f07
 WAYBEAM_SITE = https://github.com/henkwiedig/waybeam_venc.git
 WAYBEAM_SITE_METHOD = git
 # libbin.so (fetched at build time on Hisilicon boards, see near the end
@@ -62,16 +62,21 @@ else
 WAYBEAM_SOC_BUILD = cv610
 endif
 
-# waybeam's own Makefile defaults CV610_SDK_INC/CV610_SDK_LIB to a sibling
-# `../openhisilicon` checkout and `../firmware/output/target/usr/lib`, neither
-# of which exist inside a buildroot build tree — that default is for building
-# waybeam_venc standalone against a manually-cloned SDK. Point both at this
-# build's actual hisilicon-opensdk package dir (headers) and the target
-# dir's /usr/lib (the closed-source MPP .so blobs, installed below), and
-# depend on both so they exist before waybeam's build step runs. Confirmed
-# on the bench: without this, every cv610_*.c TU fails at
-# `#include "ot_common.h"` — waybeam falls back to its own default, which
-# 404s to a directory that was never created in this tree.
+# waybeam's own Makefile defaults CV610_SDK_INC/CV610_SDK_LIB to sibling
+# `../openhisilicon` and `../firmware/...` checkouts, which do not exist
+# inside a buildroot build tree -- that default is for building waybeam_venc
+# standalone. Point CV610_SDK_INC at this build's hisilicon-opensdk package
+# dir (headers) and CV610_SDK_LIB at the osdrv package's files/lib (the
+# closed-source MPP .so blobs, the same files the install hook below copies
+# to the target), and depend on both so they exist before waybeam's build
+# step runs. Confirmed on the bench: without this, every cv610_*.c TU fails
+# at `#include "ot_common.h"`.
+#
+# Not the target dir's /usr/lib: waybeam (upstream 0.91.1 on) refuses a
+# binary that NEEDs libopus.so.0, and the target's libopus is opus-openipc's,
+# SONAME libopus.so.0. Linked against the vendor libopus.so (no SONAME) it
+# NEEDs "libopus.so", which the image resolves to opus-openipc through its
+# libopus.so symlink (Ascent, bench 2026-12-05).
 ifeq ($(WAYBEAM_SOC_BUILD),cv610)
 WAYBEAM_DEPENDENCIES = hisilicon-opensdk hisilicon-osdrv-hi3516cv6xx \
 	$(call qstrip,$(BR2_PACKAGE_WAYBEAM_SENSOR_FETCH_DEPENDENCY))
@@ -163,7 +168,7 @@ WAYBEAM_MAKE_OPTS = \
 	CC_CV610_BIN=$(TARGET_CC) \
 	CV610_SENSOR_PLUGIN=os02k10 \
 	CV610_SDK_INC=$(HISILICON_OPENSDK_DIR) \
-	CV610_SDK_LIB=$(TARGET_DIR)/usr/lib
+	CV610_SDK_LIB=$(HISILICON_OSDRV_HI3516CV6XX_PKGDIR)/files/lib
 else
 # AR9311: plain V4L2 on the kernel's own headers, nothing but the compiler.
 WAYBEAM_MAKE_OPTS = \
