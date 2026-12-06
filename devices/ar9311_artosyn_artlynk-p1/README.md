@@ -242,6 +242,27 @@ lifecycled `--standby-dbm 10`). The goggles' menu switches it off and on
 (Drone Settings -> Artosyn -> Low Power When Disarmed); the overheat pause
 lowers the power either way.
 
+### Video from a computer
+
+The P1 can send the screen of a computer on its USB port in place of its
+camera's picture (`ar8030-netfeed`, in the `ar8030-transport-tx` package;
+its README has the senders and the figures). `/usr/sbin/netfeed-video
+on|off` swaps waybeam and the feeder; the goggles have a developer switch
+for it, Drone Settings -> Camera -> Video -> PC Video Input. Nothing is
+saved, a reboot brings the camera back.
+
+The USB gadget carries an empty removable drive next to the network adapter
+(`usb-gadget`, kernel `CONFIG_USB_CONFIGFS_MASS_STORAGE`). While the feeder
+is on it holds a 1 MiB read-only image with the sender scripts for Windows
+and Linux, so the computer has them at hand; `off` takes it out again. The
+network connection is not touched by either.
+
+Bench only (2026-12-06, RAM boot, the files copied in by hand and
+`usb_f_mass_storage.ko` loaded by hand): 60 frames/s to a VRX Pro, none
+dropped. No image has been built with it yet, and `usb-gadget restart` on a
+running unit leaves `usb0` down (the hotplug script takes the new interface
+down for the old one's removal); at boot the gadget is set up once.
+
 ### Heat
 
 Without airflow the P1 overheats fast: from 63 to over 100 degC SoC in

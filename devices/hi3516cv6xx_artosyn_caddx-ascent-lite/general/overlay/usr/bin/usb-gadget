@@ -30,6 +30,19 @@
 # 0x04108084), RNDIS and ACM need 2 each (notification + bulk), and a
 # composite fails to bind as a whole ("acm: can't bind, err -19"). Stock
 # has the same limit, which is why it runs serial or RNDIS, never both.
+#
+# In rndis mode the host also gets a small read-only drive with the sender
+# scripts for video from a computer (ar8030-netfeed, /usr/sbin/netfeed-video),
+# if the image is installed ($STICK_IMG). It is there all the time and not,
+# as on the P1, an empty reader the image goes into while the unit takes such
+# video: this kernel's mass storage function (HiSilicon BSP, CONFIG_ARCH_BSP)
+# takes "function active" for "medium present", so a drive without an image
+# answers READ CAPACITY with -1 blocks of 0 bytes, the host sees a 2 TiB disk
+# it cannot read, and a Linux host then keeps using READ(16), which this
+# kernel does not know, for the image that comes later. So: no image, no
+# drive. It takes the one IN endpoint RNDIS leaves; should the controller
+# refuse the pair, the gadget comes up as the network adapter alone.
+#
 # Boot is always RNDIS (or off). PC tool mode is only entered at runtime, by
 # /usr/sbin/pctool-mode (bind button long press), which runs `usb-gadget mode
 # pctool|rndis` and starts/stops pctoold around it.
@@ -40,6 +53,8 @@ GADGET_NAME=openipc
 GADGET=/sys/kernel/config/usb_gadget/${GADGET_NAME}
 FUNC=rndis.usb0
 ACM=acm.GS0
+STICK=mass_storage.usb0
+STICK_IMG=${STICK_IMG:-/usr/share/ar8030/deskcast-stick.img}
 
 # U-Boot env knobs, all optional:
 #   usbnet        rndis | off      (default rndis)
@@ -169,13 +184,42 @@ compose_rndis() {
 		echo 5162001 > "$GADGET/functions/$FUNC/os_desc/interface.rndis/sub_compatible_id"
 	fi
 
+	# The drive, behind the network function so that one keeps its
+	# interface numbers, and never without its image (see the top). Vendor,
+	# product and revision of the SCSI inquiry are 8, 16 and 4 characters.
+	if [ -r "$STICK_IMG" ] && mkdir "$GADGET/functions/$STICK" 2>/dev/null; then
+		L="$GADGET/functions/$STICK/lun.0"
+		echo 1 > "$L/removable" 2>/dev/null || true
+		echo 1 > "$L/ro"        2>/dev/null || true
+		echo 0 > "$L/cdrom"     2>/dev/null || true
+		printf '%-8s%-16s%-4s' OpenIPC deskcast 0100 > "$L/inquiry_string" 2>/dev/null || true
+		echo "$STICK_IMG" > "$L/file" 2>/dev/null ||
+			rmdir "$GADGET/functions/$STICK" 2>/dev/null || true
+	fi
+
 	echo "RNDIS" > "$GADGET/configs/c.1/strings/0x409/configuration"
 
 	ln -s "$GADGET/functions/$FUNC" "$GADGET/configs/c.1/" 2>/dev/null || true
+	[ -d "$GADGET/functions/$STICK" ] &&
+		ln -s "$GADGET/functions/$STICK" "$GADGET/configs/c.1/" 2>/dev/null || true
 	# The OS descriptors are per-configuration, so os_desc has to point at the
 	# config that carries the function.
 	[ -d "$GADGET/os_desc" ] &&
 		ln -s "$GADGET/configs/c.1" "$GADGET/os_desc/" 2>/dev/null || true
+}
+
+# Binds the gadget to the controller. With the drive in it the controller may
+# be short of endpoints (this DWC3's 3 IN endpoints: RNDIS takes two,
+# the drive the third); then the drive is
+# left out and the network adapter bound alone: that one has to work.
+bind_udc() {
+	echo "$1" > "$GADGET/UDC" 2>/dev/null && return 0
+	if [ -d "$GADGET/functions/$STICK" ]; then
+		echo "usb-gadget: no bind with the drive, network adapter alone" >&2
+		rm -f "$GADGET/configs/c.1/$STICK"
+		rmdir "$GADGET/functions/$STICK" 2>/dev/null || true
+	fi
+	echo "$1" > "$GADGET/UDC"
 }
 
 # What is composed right now: rndis, pctool, or none.
@@ -241,7 +285,7 @@ up() {
 	set_role_device
 
 	UDC=$(udc_name) || die "no UDC registered (dr_mode should be \"otg\" or \"peripheral\")"
-	echo "$UDC" > "$GADGET/UDC"
+	bind_udc "$UDC"
 
 	if [ "$MODE" = "pctool" ]; then
 		echo "usb-gadget: PC tool serial port /dev/ttyGS$(cat "$GADGET/functions/$ACM/port_num" 2>/dev/null) up (UDC $UDC)"
@@ -286,10 +330,12 @@ down() {
 	fi
 
 	rm -f "$GADGET/os_desc/c.1"
+	rm -f "$GADGET/configs/c.1/$STICK"
 	rm -f "$GADGET/configs/c.1/$FUNC"
 	rm -f "$GADGET/configs/c.1/$ACM"
 	rmdir "$GADGET/configs/c.1/strings/0x409" 2>/dev/null || true
 	rmdir "$GADGET/configs/c.1"               2>/dev/null || true
+	rmdir "$GADGET/functions/$STICK"          2>/dev/null || true
 	rmdir "$GADGET/functions/$FUNC"           2>/dev/null || true
 	rmdir "$GADGET/functions/$ACM"            2>/dev/null || true
 	rmdir "$GADGET/strings/0x409"             2>/dev/null || true
@@ -317,6 +363,11 @@ status() {
 	if [ -d "$GADGET" ]; then
 		echo "gadget    : composed, UDC='$(cat "$GADGET/UDC" 2>/dev/null)'"
 		echo "netdev    : $(iface || echo '(none)')"
+		if [ -d "$GADGET/functions/$STICK" ]; then
+			echo "drive     : $(cat "$GADGET/functions/$STICK/lun.0/file" 2>/dev/null | grep . || echo '(EMPTY: this kernel shows the host a 2 TiB disk)')"
+		else
+			echo "drive     : (none)"
+		fi
 	else
 		echo "gadget    : not composed"
 	fi

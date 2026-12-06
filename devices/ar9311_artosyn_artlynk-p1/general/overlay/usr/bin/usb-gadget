@@ -7,6 +7,13 @@
 # used because Windows binds it driverless given the Microsoft OS
 # descriptors composed below; macOS and Linux speak it too.
 #
+# Next to the network adapter the host gets a removable drive with nothing
+# in it, a card reader without a card: /usr/sbin/netfeed-video puts a small
+# image with the sender scripts in while the unit takes video from a
+# computer (and takes it out again), which neither plugs the gadget anew nor
+# touches the network. Read-only. It needs CONFIG_USB_CONFIGFS_MASS_STORAGE;
+# on a kernel without it the gadget is the network adapter alone.
+#
 # dwc2 is dr_mode = "otg" in the stock DT and comes up as a device on its
 # own when plugged into a host; there is no usb_role switch on this kernel,
 # so set_role_device() below only has to find the UDC.
@@ -16,6 +23,7 @@ set -e
 GADGET_NAME=openipc
 GADGET=/sys/kernel/config/usb_gadget/${GADGET_NAME}
 FUNC=rndis.usb0
+STICK=mass_storage.usb0
 
 # U-Boot env knobs, all optional:
 #   usbnet        rndis | off      (default rndis)
@@ -123,11 +131,24 @@ compose() {
 		echo 5162001 > "$GADGET/functions/$FUNC/os_desc/interface.rndis/sub_compatible_id"
 	fi
 
+	# The empty drive, behind the network function so that one keeps its
+	# interface numbers. Vendor, product and revision of the SCSI inquiry
+	# are 8, 16 and 4 characters.
+	if mkdir "$GADGET/functions/$STICK" 2>/dev/null; then
+		L="$GADGET/functions/$STICK/lun.0"
+		echo 1 > "$L/removable" 2>/dev/null || true
+		echo 1 > "$L/ro"        2>/dev/null || true
+		echo 0 > "$L/cdrom"     2>/dev/null || true
+		printf '%-8s%-16s%-4s' OpenIPC deskcast 0100 > "$L/inquiry_string" 2>/dev/null || true
+	fi
+
 	mkdir -p "$GADGET/configs/c.1/strings/0x409"
 	echo "RNDIS" > "$GADGET/configs/c.1/strings/0x409/configuration"
 	echo 250     > "$GADGET/configs/c.1/MaxPower"
 
 	ln -s "$GADGET/functions/$FUNC" "$GADGET/configs/c.1/" 2>/dev/null || true
+	[ -d "$GADGET/functions/$STICK" ] &&
+		ln -s "$GADGET/functions/$STICK" "$GADGET/configs/c.1/" 2>/dev/null || true
 	# The OS descriptors are per-configuration, so os_desc has to point at the
 	# config that carries the function.
 	[ -d "$GADGET/os_desc" ] &&
@@ -167,6 +188,19 @@ stop_dhcpd() {
 	rm -f /tmp/udhcpd.usb0.pid
 }
 
+# Binds the gadget to the controller. With the drive in it the controller may
+# be short of endpoints; then the drive is
+# left out and the network adapter bound alone: that one has to work.
+bind_udc() {
+	echo "$1" > "$GADGET/UDC" 2>/dev/null && return 0
+	if [ -d "$GADGET/functions/$STICK" ]; then
+		echo "usb-gadget: no bind with the drive, network adapter alone" >&2
+		rm -f "$GADGET/configs/c.1/$STICK"
+		rmdir "$GADGET/functions/$STICK" 2>/dev/null || true
+	fi
+	echo "$1" > "$GADGET/UDC"
+}
+
 up() {
 	case "$MODE" in
 		off) echo "usb-gadget: disabled (usbnet=off)"; return 0 ;;
@@ -185,7 +219,7 @@ up() {
 	set_role_device
 
 	UDC=$(udc_name) || die "no UDC registered (dr_mode should be \"otg\" or \"peripheral\")"
-	echo "$UDC" > "$GADGET/UDC"
+	bind_udc "$UDC"
 
 	IF=$(iface)
 	[ -n "$IF" ] || die "gadget bound but no netdev appeared"
@@ -212,9 +246,11 @@ down() {
 	[ -e "$GADGET/UDC" ] && echo "" > "$GADGET/UDC" 2>/dev/null || true
 
 	rm -f "$GADGET/os_desc/c.1"
+	rm -f "$GADGET/configs/c.1/$STICK"
 	rm -f "$GADGET/configs/c.1/$FUNC"
 	rmdir "$GADGET/configs/c.1/strings/0x409" 2>/dev/null || true
 	rmdir "$GADGET/configs/c.1"               2>/dev/null || true
+	rmdir "$GADGET/functions/$STICK"          2>/dev/null || true
 	rmdir "$GADGET/functions/$FUNC"           2>/dev/null || true
 	rmdir "$GADGET/strings/0x409"             2>/dev/null || true
 	rmdir "$GADGET"                           2>/dev/null || true
@@ -228,6 +264,11 @@ status() {
 	if [ -d "$GADGET" ]; then
 		echo "gadget    : composed, UDC='$(cat "$GADGET/UDC" 2>/dev/null)'"
 		echo "netdev    : $(iface || echo '(none)')"
+		if [ -d "$GADGET/functions/$STICK" ]; then
+			echo "drive     : $(cat "$GADGET/functions/$STICK/lun.0/file" 2>/dev/null | grep . || echo '(empty)')"
+		else
+			echo "drive     : (none, no mass storage function in this kernel)"
+		fi
 	else
 		echo "gadget    : not composed"
 	fi
