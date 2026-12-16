@@ -176,31 +176,49 @@ kernel's dwc2 is device-only. The board's USB hub (seen on photos) then puts
 the FC's VCP and the air unit side by side behind the AIO's one USB-C port
 -- an inference, not seen on a unit.
 
-Install: the stock goggles' air unit update, as on the SKY (image named as
-BetaFPV's, `P1_SKY_AIO_*`, on the goggles' card), or the stock U-Boot's USB
-upgrade: the AIO's U-Boot has the SKY's ("Artosyn Artousb Uboot HID"), so
-`ar9311-usbburn.py flash --aio P1_SKY_AIO_..._OpenIPC_<sha>.img --from-stock`
-(`--aio` because the tool cannot see which board is on the cable; untested
-on an AIO).
+Install, with no serial adapter and no mask-ROM trick, while the unit still
+boots stock (done this way on an AIO with stock 2.1.2):
 
-RAM boot: `ar9311-usbboot.py linux`, as on the SKY, with the AIO build's
-kernel, initramfs and dtb (picked by itself from the AIO's images). The
-patched SKY SPL and U-Boot never touch the board's flash and the vendor
-(DDR training) blob is the AIO's own byte for byte; to reach the mask ROM,
-hold the SPI-NOR's CLK (pin 6 of an 8-pin part) to ground while the board
-powers up. Unverified: that the SKY SPL's DDR setup is the AIO's (its own
-SPL is another build), and whether Linux sees the NOR in a RAM boot -- on
-the SKY the kernel only reads the SPI-NAND after U-Boot has set up the
-controller (`--nand-root`), and nothing sets it up for the NOR here. So the
-RAM boot runs OpenIPC without the flash; installing from it waits on that.
+1. `ar9311-usbboot.py linux --via stock-uboot --reboot-ssh` RAM-boots
+   OpenIPC through stock's own U-Boot USB loader (below); nothing is written.
+2. In that RAM boot, `sysupgrade --no_switch P1_SKY_AIO_..._OpenIPC_<sha>.img`
+   writes bank 1 and reads it back; stock in bank 0 stays active.
+3. Optional: `ar9311-usbboot.py linux --via stock-uboot --reboot-ssh
+   --flash-root` boots the RAM kernel on bank 1's squashfs and the shared
+   jffs2 overlay, as the flash boot will have them.
+4. `openipc-bsel set 1` (in step 3's boot), or `sysupgrade <img>` again from
+   a plain RAM boot (it skips what is already written), makes bank 1
+   active. The AIO SPL then takes the GPT copy at the chip's end and boots
+   OpenIPC from the NOR.
 
-NOT hardware-tested -- no AIO unit has run any of it. Open, for the first
-unit (stock shell over serial): `cat /proc/mtd` and the boot log's
-`mtdparts=` (chip size -- 32 MiB assumed, and the GPT's disk ending at the
-chip's end, which `openipc-bsel set` checks and refuses otherwise; partition
-order), whether the region behind userapp1 is really empty, the SPI-NOR on
-mainline `spi-nor` through `spi-ar9301` (only ever run with the SPI-NAND), and
-whether the goggles' update writes the AIO image.
+Updates after that: the goggles' OTA menu (`p1-ota`, which checks the air
+unit's flash type first) or `sysupgrade` over SSH write the other bank and
+switch to it. Back to stock: `sysupgrade` with BetaFPV's
+`P1_SKY_AIO_*.img` (it takes stock images when their loader, romcode and
+vendor parts are the unit's), or BetaFPV's USB flasher.
+
+RAM boot, two ways. `--via stock-uboot` (AIO only): stock's SPL trains DDR
+and starts its U-Boot as the USB download loader when the boot-request word
+0x0a106138 is 3 (`--reboot-ssh` sets it over SSH: stock's
+`/etc/fb_reboot 9311`, or `devmem` on OpenIPC), and the script loads kernel, dtb
+and initramfs through the loader's memory-write and command ports, after
+fingerprinting the loader's code (stock 2.1.2). Both banks keep stock's
+U-Boot, so a unit on OpenIPC keeps that loader. The mask-ROM way, as on the
+SKY (hold the SPI-NOR's CLK, pin 6, to ground at power-up): the SKY's
+patched SPL trains the AIO's DDR, but the U-Boot transfer stalled half-way
+on the one unit tried, unexplained so far. In a RAM boot the kernel reads
+the NOR (mainline `spi-nor` through `spi-ar9301`) byte for byte as a stock
+dump has it.
+
+Hardware-tested on one AIO (stock 2.1.2, hardware V1.3): the stock-uboot
+RAM boot, the bank-1 install and switch, flash boots of both banks, an
+update from the goggles' OTA menu with a warm reboot, and the air stack
+(camera with AE and AWB, wave5, AR8030 link, msposd). Not tried: the stock
+goggles' update or `ar9311-usbburn.py flash --aio` with an OpenIPC image,
+`sysupgrade` back to stock, the reboot into the loader from OpenIPC. There
+is no boot guard, and the way back from a flash boot that hangs is unproven:
+the SPL's serial console ('c' at SPL time, untried) or the mask ROM, whose
+RAM boot does not get through on the AIO yet.
 
 ## Status
 

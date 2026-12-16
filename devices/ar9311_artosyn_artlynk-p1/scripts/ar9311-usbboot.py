@@ -10,10 +10,22 @@ needed. Nothing is written to the board's NAND.
       SKY AIO, SPI-NOR): nothing here reads the board's flash, and its
       vendor blob is the SKY's; its dtb (artlynk-p1-aio.dtb) is picked when
       the images have no proxima-9311-air.dtb
+  ar9311-usbboot.py linux --via stock-uboot [--reboot-ssh [HOST]] ...
+      (P1 SKY AIO only) no mask ROM and no CLK bridge: while the AIO still
+      boots stock, let stock's own SPL train DDR and start U-Boot, then drive
+      its USB download loader (1d6b:0100) to load the kernel/initramfs/dtb
+      into RAM and bootm them. --reboot-ssh SSHes into the AIO and reboots it
+      into that loader (stock: `fb_reboot 9311`; OpenIPC: the same boot-request
+      word by devmem), printing (--save-cmdline: saving) its /proc/cmdline
+      first. This avoids the fragile mask-ROM DDR path; the loader's code is
+      fingerprinted (stock 2.1.2) before use. A command line U-Boot's parser
+      would mangle (the SPL's mtdparts=...(name)...) goes in through the dtb.
   ar9311-usbboot.py linux --nand-root ...
       kernel/dtb only, root on the rootfs flashed to userapp1 (slot B), with
       the dtb's own (flash boot) command line: proves a slot-B install boots
-      before it is made the active slot
+      before it is made the active slot. On the AIO (--via stock-uboot) the
+      same as --flash-root: the squashfs on the NOR, with the overlay in
+      rootfs_data, as the flash boot has them
   ar9311-usbboot.py uboot  [--images DIR]      stop at the stock U-Boot
   ar9311-usbboot.py spl    <loader.bin>        just run an IMGI loader
 
@@ -87,8 +99,10 @@ checks no CRC; the uImage CRCs and the OTRA sum are fixed up anyway):
                       U-Boot runs on its default env)
 """
 import argparse
+import hashlib
 import os
 import struct
+import subprocess
 import sys
 import time
 import uuid
@@ -125,8 +139,27 @@ def usb_backend():
     return _backend[0]
 
 
+_watch = {"t0": None, "present": None}
+
+
 def _rom():
-    return usb.core.find(idVendor=ROM_VID, idProduct=ROM_PID, backend=usb_backend())
+    dev = usb.core.find(idVendor=ROM_VID, idProduct=ROM_PID, backend=usb_backend())
+    w = _watch
+    if w["t0"] is not None and (dev is not None) != w["present"]:
+        w["present"], w["quiet"] = dev is not None, False
+        t = time.time() - w["t0"]
+        if dev is None:
+            print(f"  t+{t:5.1f} s  ROM device gone")
+        else:
+            speed = {1: "low", 2: "full", 3: "high", 4: "super"}.get(getattr(dev, "speed", None), "?")
+            print(f"  t+{t:5.1f} s  ROM device present (bus {dev.bus} address {dev.address}, "
+                  f"rev {dev.bcdDevice:04x}, {speed} speed)")
+    return dev
+
+
+def watch_usb():
+    """From now on, print each time the ROM device comes or goes (time since this call)."""
+    _watch.update(t0=time.time(), present=None, quiet=False)
 
 
 # Windows only: how long a device at the stale instance's address may stay
@@ -134,7 +167,7 @@ def _rom():
 STALE_GRACE = 5.0
 
 
-def find_rom(timeout=10.0, not_addr=None, settle=0.5):
+def find_rom(timeout=10.0, not_addr=None, settle=0.5, grace=STALE_GRACE):
     """Wait for a stable ROM device; not_addr=(bus, address) skips a stale instance.
 
     The stale instance is the one a session was just fed, which the ROM
@@ -169,7 +202,7 @@ def find_rom(timeout=10.0, not_addr=None, settle=0.5):
                 continue
         if not gone and (dev.bus, dev.address) == not_addr:
             since = since or time.time()
-            if os.name != "nt" or time.time() - since < STALE_GRACE:
+            if os.name != "nt" or time.time() - since < grace:
                 time.sleep(0.05)
                 continue
         try:
@@ -193,20 +226,52 @@ def write_mem(dev, addr, data, label):
     step = MAX_XFER - 12
     t0 = time.time()
     for off in range(0, len(data), step):
-        dev.ctrl_transfer(0x40, 0x0C, 0, 0, _pkt(addr + off, data[off:off + step]), timeout=5000)
+        try:
+            dev.ctrl_transfer(0x40, 0x0C, 0, 0, _pkt(addr + off, data[off:off + step]), timeout=5000)
+        except usb.core.USBError:
+            print(f"  {label:10s} {addr:#010x} stopped at +{off:#x} of {len(data)} B "
+                  f"({off // step} transfers went in, {time.time() - t0:.2f} s)")
+            raise
     rate = len(data) / max(time.time() - t0, 1e-3) / 1024
     print(f"  {label:10s} {addr:#010x} {len(data):8d} B  {rate:6.0f} KiB/s")
 
 
-def run_session(writes, timeout, not_addr=None, regs=()):
-    """Feed one ROM download session and start it; returns the device's (bus, addr)."""
+def run_session(writes, timeout, not_addr=None, regs=(), probe=None):
+    """Feed one ROM download session and start it; returns the device's (bus, addr).
+
+    probe=(addr, data): a small write each instance must take before the
+    session goes in. An instance the ROM has left (the CPU runs the SPL)
+    stays on the bus but answers nothing, so the probe times out there; on
+    Windows, where every instance has the same address, that is what tells
+    the stale one from the ROM back after DDR training.
+    """
     skip = not_addr
-    for _ in range(4):
-        dev = find_rom(timeout=timeout, not_addr=skip)
+    end = time.time() + timeout
+    answered = gone_seen = False
+    tries = 0
+    while time.time() < end and tries < 25:
+        dev = find_rom(timeout=max(end - time.time(), 0.1), not_addr=skip,
+                       grace=1.0 if probe else STALE_GRACE)
         if dev is None:
-            sys.exit("ROM device 5343:0200 not found - power-cycle the board / check the serial log")
+            break
+        tries += 1
         where = (dev.bus, dev.address)
         try:
+            if probe:
+                try:
+                    dev.ctrl_transfer(0x40, 0x0C, 0, 0, _pkt(*probe), timeout=1000)
+                except usb.core.USBError as e:
+                    if not _watch.get("quiet"):
+                        t = time.time() - _watch["t0"] if _watch["t0"] else 0
+                        print(f"  t+{t:5.1f} s  no answer from it ({e}), still waiting")
+                        _watch["quiet"] = True
+                    usb.util.dispose_resources(dev)
+                    skip = where
+                    continue
+                if not answered:
+                    t = time.time() - _watch["t0"] if _watch["t0"] else 0
+                    print(f"  t+{t:5.1f} s  it answers: session 2, U-Boot into DDR")
+                answered = True
             for addr, data, label in writes:
                 write_mem(dev, addr, data, label)
             for addr, value in regs:
@@ -224,7 +289,493 @@ def run_session(writes, timeout, not_addr=None, regs=()):
             pass  # the ROM may jump before completing the status stage
         usb.util.dispose_resources(dev)
         return where
+    if probe and not answered:
+        sys.exit("no ROM session after DDR training: the device never answered.\n"
+                 "If the lines above never say 'gone', the board did not come back -- it\n"
+                 "stopped in the SPL (DDR training, or on its way back into the ROM).\n"
+                 "Power-cycle the board before the next try.")
+    if tries == 0:
+        sys.exit("ROM device 5343:0200 not found - power-cycle the board / check the serial log")
+    if probe:
+        sys.exit("the board stopped answering in the middle of the session (see 'stopped at'\n"
+                 "above) and did not come back. Power-cycle it before the next try.")
     sys.exit("ROM device kept dropping off")
+
+# ------------------------------------------------ stock U-Boot loader (no CLK bridge)
+#
+# A second way onto the board that needs no mask-ROM trick, as long as it still
+# boots stock: stock's own SPL trains DDR and starts U-Boot, which on the
+# boot-request word (0x0a106138 == 3, what `/etc/fb_reboot 9311` writes over
+# SSH) comes up as the "Artosyn Artousb Uboot HID" download gadget
+# (1d6b:0100). That gadget speaks the OTRA framing our usbburn.py uses, but
+# besides the port-0 image upgrade it also serves:
+#   port 5 "ufgt"  memory read     port 4 "uftr"  memory write
+# and -- the key that makes a RAM boot possible with no serial console -- a
+# RAM command callback: once the address of U-Boot's run_command is written
+# into a known slot, a port-6 frame runs its payload as a U-Boot command line
+# and reports $? back through a scratch word. So we load the kernel, dtb and
+# initramfs into RAM over USB, set the environment, and drive `bootm` stage by
+# stage, all without a UART.
+#
+# The layout below (slot addresses + four code fingerprints of the relocated
+# stock 2.1.2 U-Boot, plus the exact frame/command sequence) is the fpvOS
+# Flasher Companion's AIO RAM kit (src/loader.rs `AIO`, src/aio_ram.rs
+# `start_from_ram`), which has run on a P1 AIO. verify() refuses to touch a
+# loader whose code does not match, so a different build stops safely here.
+# Run from this script on a P1 AIO (stock 2.1.2): RAM boot and --flash-root.
+
+UBOOT_VID, UBOOT_PID = 0x1D6B, 0x0100
+EP_OUT, EP_IN = 0x02, 0x81
+OTRA_MAGIC = bytes([0xFF, 0x55, 0xFF, 0xAA, 0x41, 0x52, 0x54, 0x4F])  # first byte = report
+SCRATCH = 0x24BFF000                      # a spare RAM word results are read through
+# RAM load map for the stock-U-Boot path. Kernel and dtb are the AIO kit's
+# (proven on a unit; the kit boots without an initrd). The initramfs sits
+# between them: our uImage unpacks to 0x200a0000 (~7.5 MiB), and our dtb
+# keeps 0x25000000-0x28000000 (mmz) no-map, which a ramdisk must stay out of
+# -- the first try, at 0x26000000, was inside it. check_load_map() refuses
+# any map that overlaps the dtb's reserved memory.
+SK_KADDR, SK_RDADDR, SK_DTADDR = 0x24400000, 0x23000000, 0x22080000
+
+_AIO_BASE = 0x2FE6E000                     # where the AIO's stock 2.1.2 U-Boot relocates
+AIO_LAYOUT = {
+    "family": "P1 AIO stock 2.1.2",
+    "magic": _AIO_BASE + 444336,
+    "table": _AIO_BASE + 444104,
+    "callback": _AIO_BASE + 444264,
+    "command": _AIO_BASE + 132912,         # run_command, written into the callback slot
+    "callbacks": [_AIO_BASE + 248296, 0, 0, 0, _AIO_BASE + 249128, _AIO_BASE + 249584, 0],
+    "fingerprints": [
+        (_AIO_BASE + 249128, "4424c6e18b88cd4f4ca7f8165df6b8f5ebe0785ace4a8503b35f4f57e6fc70ec"),
+        (_AIO_BASE + 249584, "3814e960cd09ae28c8068889bd13c5c4a75cac9a5dff409164a9921168d90fdb"),
+        (_AIO_BASE + 132912, "d5e7caa635ba5af4b785d0e665f8ddeccadd6c2f7e3afaa483725954a328992e"),
+        (_AIO_BASE + 246000, "fa1863401a64e73cb609ac67db1e64163a8998c6d83c7672557afcec67709910"),
+    ],
+}
+FRAME = 15          # the loader takes 15 data bytes / 15 command characters per frame
+BOOT_WORD_ADDR = "a106138"   # the boot-request word; 0x202 traps a crash back to the loader
+
+
+class StockUBoot:
+    """The stock Artosyn U-Boot HID download gadget (1d6b:0100), driven over libusb."""
+
+    def __init__(self, layout, timeout=60):
+        self.layout = layout
+        deadline = time.time() + timeout
+        self.dev = None
+        while self.dev is None:
+            dev = usb.core.find(idVendor=UBOOT_VID, idProduct=UBOOT_PID, backend=usb_backend())
+            if dev is not None:
+                try:
+                    try:
+                        if dev.is_kernel_driver_active(0):
+                            dev.detach_kernel_driver(0)
+                    except NotImplementedError:
+                        pass   # Windows: WinUSB is bound (Zadig), nothing to detach
+                    usb.util.claim_interface(dev, 0)
+                    self.dev = dev
+                    speed = {1: "low", 2: "full", 3: "high", 4: "super"}.get(
+                        getattr(dev, "speed", None), "?")
+                    print(f"  U-Boot download gadget on bus {dev.bus} address {dev.address} "
+                          f"({speed} speed)")
+                    # a tester's first transfer, right after enumeration, failed
+                    # with an I/O error once; give the gadget a moment
+                    time.sleep(1.0)
+                    break
+                except NotImplementedError as e:
+                    sys.exit(f"libusb cannot drive 1d6b:0100 ({e}): on Windows bind WinUSB to it "
+                             "with Zadig (see ar9311-usbburn.py --help), then run this again.")
+                except usb.core.USBError as e:
+                    if os.name == "nt":
+                        sys.exit(f"libusb: {e}: bind WinUSB to 1d6b:0100 with Zadig "
+                                 "(see ar9311-usbburn.py --help), then run this again.")
+            if time.time() > deadline:
+                sys.exit(f"the stock U-Boot download gadget (1d6b:0100) never appeared within {timeout:.0f} s: "
+                         "the AIO did not reboot into its USB loader (on stock: did `/etc/fb_reboot 9311` "
+                         "run? from OpenIPC: the request did not survive the reboot, and it boots "
+                         "from its flash as usual).")
+            time.sleep(0.3)
+
+    def _frame(self, kind, body):
+        p = bytearray(48 + len(body))
+        p[0:8] = OTRA_MAGIC
+        struct.pack_into("<I", p, 16, 48 + len(body))
+        struct.pack_into("<I", p, 20, 1)
+        p[28] = 1
+        struct.pack_into("<H", p, 36, kind)
+        struct.pack_into("<H", p, 38, 12)
+        struct.pack_into("<I", p, 40, len(body))
+        p[48:] = body
+        return bytes(p)
+
+    @staticmethod
+    def _setup(tag, count, addr):
+        return tag + struct.pack("<IQ", count, addr)
+
+    def _out(self, kind, body):
+        p = self._frame(kind, body)
+        if self.dev.write(EP_OUT, p, timeout=5000) != len(p):
+            raise usb.core.USBError("short USB write to the loader")
+
+    def read(self, addr, size):
+        out = bytearray()
+        while len(out) < size:
+            n = min(FRAME, size - len(out))
+            self._out(5, self._setup(b"ufgt", n, addr + len(out)))
+            buf = bytes(self.dev.read(EP_IN, 48 + n, timeout=2000))
+            if (len(buf) != 48 + n or buf[1:8] != OTRA_MAGIC[1:]
+                    or struct.unpack_from("<H", buf, 36)[0] != 2
+                    or struct.unpack_from("<I", buf, 40)[0] != n):
+                raise usb.core.USBError(f"malformed loader reply at {addr + len(out):#x}")
+            out += buf[48:48 + n]
+        return bytes(out)
+
+    def read_u32(self, addr):
+        return struct.unpack("<I", self.read(addr, 4))[0]
+
+    def read_u64(self, addr):
+        return struct.unpack("<Q", self.read(addr, 8))[0]
+
+    def write(self, addr, data):
+        self._out(4, self._setup(b"uftr", len(data), addr))
+        off = 0
+        while off < len(data):
+            self._out(4, data[off:off + FRAME])
+            off += FRAME
+
+    def command(self, text):
+        if len(text) > 15:
+            sys.exit(f"internal: U-Boot command over 15 characters: {text!r}")
+        self._out(6, text.encode())
+        time.sleep(0.2)
+
+    # --- verify (refuses anything but the fingerprinted stock loader) ---
+
+    def verify(self):
+        l = self.layout
+        for attempt in range(4):
+            try:
+                m = self.read(l["magic"], 8)
+                break
+            except usb.core.USBError as e:
+                # reads change nothing on the board; the first transfer after
+                # enumeration has failed once (Errno 5) and worked on a retry
+                if attempt == 3:
+                    sys.exit(f"the download gadget does not answer ({e}). Unplug the AIO for "
+                             "five seconds (it starts stock) and run this again.")
+                print(f"  first contact failed ({e}); retrying ...")
+                time.sleep(1.0)
+        if m[0] != 0xFF or m[1:] != OTRA_MAGIC[1:]:
+            sys.exit("the download gadget did not answer at the AIO loader's magic. "
+                     "Only a P1 AIO on stock 2.1.2 is driven here; power-cycle and retry.")
+        for addr, want in l["fingerprints"]:
+            if hashlib.sha256(self.read(addr, 64)).hexdigest() != want:
+                sys.exit("the loader answers like the P1 AIO's but its code does not match this "
+                         "build of stock U-Boot; nothing was written. Report the stock version. "
+                         "Power-cycle the board.")
+        table = self.read(l["table"], 168)
+        for i in range(7):
+            kind, zero, ptr = struct.unpack_from("<QQQ", table, i * 24)
+            expect = i if i >= 4 else 0
+            ok_ptr = ptr == l["callbacks"][i] or (i == 6 and ptr == l["command"])
+            if kind != expect or zero != 0 or not ok_ptr:
+                sys.exit("unrecognised loader dispatch table; nothing was written. Power-cycle.")
+        # arm the RAM command callback: a port-6 frame now runs its text as a command
+        self.write(l["callback"], struct.pack("<Q", l["command"]))
+        if self.read_u64(l["callback"]) != l["command"]:
+            sys.exit("could not arm the loader's command callback; nothing was written.")
+        print(f"  loader verified: the {l['family']} one (4 fingerprints + dispatch table)")
+
+    # --- command helpers (all 15-char frames; results fetched through SCRATCH) ---
+
+    def poke(self, word):
+        self.write(SCRATCH, word)
+
+    def status(self):
+        self.poke(b"\xee\xee\xee\xee")
+        self.command(f"mw {SCRATCH:x} $?")
+        return self.read_u32(SCRATCH)
+
+    def checked(self, cmd, what):
+        print(f"  U-Boot: {what}")
+        self.command(cmd)
+        rc = self.status()
+        if rc != 0:
+            extra = " (the command channel did not answer)" if rc == 0xEEEEEEEE else ""
+            sys.exit(f'"{what}" failed in U-Boot (return code {rc:#x}){extra}. Nothing was '
+                     "written to the flash. Unplug the AIO for five seconds: it starts stock.")
+
+    def crc32_at(self, var, length):
+        self.poke(b"\0\0\0\0")
+        for c in (f"set s {length:x}", f"set c {SCRATCH:x}", f"crc32 ${var} $s $c"):
+            self.command(c)
+        return struct.unpack(">I", self.read(SCRATCH, 4))[0]   # U-Boot stores crc32 big-endian
+
+    def boot_word(self):
+        self.poke(b"\xee\xee\xee\xee")
+        for c in (f"set b {BOOT_WORD_ADDR}", f"set c {SCRATCH:x}", "cp.l $b $c 1"):
+            self.command(c)
+        return self.read_u32(SCRATCH)
+
+    def load(self, name, addr, data):
+        print(f"  loading the {name} into RAM at {addr:#x} ({len(data)} bytes) ...", flush=True)
+        self.write(addr, data)
+        self.command(f"set d {addr:x}")
+        got = self.crc32_at("d", len(data))
+        if got != zlib.crc32(data) & 0xFFFFFFFF:
+            sys.exit(f"the {name} did not land in RAM correctly (checksum {got:08x}, expected "
+                     f"{zlib.crc32(data) & 0xFFFFFFFF:08x}). Nothing was started; power-cycle.")
+        print(f"  {name} verified on-device (crc32 {got:08x})")
+
+
+def legacy_ramdisk(data, load):
+    """Wrap an initramfs as a legacy U-Boot ramdisk image (mkimage -A arm64 -O linux
+    -T ramdisk -C none). The AIO's U-Boot 2020.10 rejects `bootm start` with a bare
+    address ("Wrong Ramdisk Image Format", $? = 1, seen on a unit); a legacy image
+    needs no addr:size syntax, and the command fits the 15-character frames."""
+    h = bytearray(struct.pack(">IIIIIIIBBBB32s", 0x27051956, 0, 0, len(data), load + 64,
+                              load + 64, zlib.crc32(data) & 0xFFFFFFFF,
+                              5, 22, 3, 0, b"initramfs"))   # Linux, arm64, ramdisk, none
+    struct.pack_into(">I", h, 4, zlib.crc32(h) & 0xFFFFFFFF)
+    return bytes(h) + data
+
+
+def fdt_props(dtb):
+    """(node path list, property name, value) of every property in a flattened device tree."""
+    off_struct, off_strings = struct.unpack_from(">II", dtb, 8)
+    path, pos = [], off_struct
+    while True:
+        tag = struct.unpack_from(">I", dtb, pos)[0]
+        pos += 4
+        if tag == 1:                                   # FDT_BEGIN_NODE
+            end = dtb.index(b"\0", pos)
+            path.append(dtb[pos:end].decode())
+            pos = (end + 4) & ~3
+        elif tag == 2:                                 # FDT_END_NODE
+            path.pop()
+        elif tag == 3:                                 # FDT_PROP
+            size, name_off = struct.unpack_from(">II", dtb, pos)
+            name = dtb[off_strings + name_off:dtb.index(b"\0", off_strings + name_off)]
+            yield path, name, dtb[pos + 8:pos + 8 + size]
+            pos = (pos + 8 + size + 3) & ~3
+        elif tag == 9:                                 # FDT_END
+            return
+
+
+def reserved_memory(dtb):
+    """(start, end) of every /reserved-memory child's reg in a flattened device tree."""
+    out = []
+    for path, name, val in fdt_props(dtb):
+        if name == b"reg" and len(path) == 3 and path[1] == "reserved-memory":
+            for i in range(0, len(val), 16):           # 2 address + 2 size cells
+                a, s = struct.unpack_from(">QQ", val, i)
+                out.append((a, a + s))
+    return out
+
+
+def dtb_bootargs(dtb):
+    """/chosen/bootargs of a flattened device tree, or None."""
+    for path, name, val in fdt_props(dtb):
+        if name == b"bootargs" and path[1:] == ["chosen"]:
+            return val.rstrip(b"\0").decode()
+    return None
+
+
+def fdt_set_bootargs(dtb, text):
+    """The flattened device tree with /chosen/bootargs replaced by text (the
+    property must exist). Header layout as dtc writes it: memory reservations,
+    structure block, strings block; the structure block's growth moves the
+    strings block up."""
+    magic, total, off_struct, off_strings, off_rsv, ver, lcv, boot_cpu, sz_strings, sz_struct = \
+        struct.unpack_from(">10I", dtb, 0)
+    if magic != 0xD00DFEED or not off_rsv < off_struct < off_strings:
+        sys.exit("internal: unexpected device tree layout")
+    path, pos = [], off_struct
+    while True:
+        tag = struct.unpack_from(">I", dtb, pos)[0]
+        pos += 4
+        if tag == 1:
+            end = dtb.index(b"\0", pos)
+            path.append(dtb[pos:end].decode())
+            pos = (end + 4) & ~3
+        elif tag == 2:
+            path.pop()
+        elif tag == 3:
+            size, name_off = struct.unpack_from(">II", dtb, pos)
+            name = dtb[off_strings + name_off:dtb.index(b"\0", off_strings + name_off)]
+            if name == b"bootargs" and path[1:] == ["chosen"]:
+                old_end = (pos + 8 + size + 3) & ~3
+                val = text.encode() + b"\0"
+                new = struct.pack(">II", len(val), name_off) + val
+                new += b"\0" * (-len(new) % 4)
+                grow = len(new) - (old_end - pos)
+                out = bytearray(dtb[:pos] + new + dtb[old_end:])
+                struct.pack_into(">I", out, 4, total + grow)
+                struct.pack_into(">I", out, 12, off_strings + grow)
+                struct.pack_into(">I", out, 36, sz_struct + grow)
+                return bytes(out)
+            pos = (pos + 8 + size + 3) & ~3
+        elif tag == 9:
+            sys.exit("internal: the device tree has no /chosen/bootargs")
+
+
+# What the AIO's stock SPL appends to the dtb's bootargs when it boots bank 1
+# from flash (its set_bootargs, 0x1122e0: "mtdparts=" built from the GPT, then
+# part_info = the bitmask of GPT entries marked active -- 5463 = bank 1). Taken
+# from the SPL run in an emulator on the unit's own flash after `openipc-bsel
+# set 1`; that run reproduced the unit's real stock command line byte for byte
+# on its untouched flash. A --flash-root RAM boot passes the same line, so the
+# kernel sees exactly what a flash boot will give it.
+AIO_SPL_BANK1_SUFFIX = (
+    " mtdparts=artosyn_qspi:64k@0(romcode),256k(spl0),256k(spl1),64k(gpt),384K(vendor),"
+    "512K(factory),512K(usr_data),256K(env0),256K(env1),640K(uboot0),640K(uboot1),"
+    "3712K(kernel0),3712K(kernel1),256K(dtb0),256K(dtb1),8384K(userapp0),8384K(userapp1)"
+    " part_info=5463")
+
+# U-Boot's command parser takes these as plain characters; anything else in a
+# command line goes in through the device tree instead (fdt_set_bootargs).
+_PLAIN_BOOTARGS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=,./_-: ")
+
+
+def check_load_map(regions, dtb):
+    """Stop if two RAM images overlap, or one lands in memory the dtb reserves."""
+    spans = [(a, a + len(d), n) for a, d, n in regions]
+    for i, (a, e, n) in enumerate(spans):
+        for b, f, m in spans[i + 1:]:
+            if a < f and b < e:
+                sys.exit(f"internal: the {n} and the {m} overlap in RAM")
+        for b, f in reserved_memory(dtb):
+            if a < f and b < e:
+                sys.exit(f"internal: the {n} at {a:#x}-{e:#x} lies in memory the device tree "
+                         f"reserves ({b:#x}-{f:#x}); the kernel would not see it")
+
+
+def _set_words(u, var, text):
+    """Build a long value into $<var> with 15-character `set` commands (the kit's way)."""
+    first = True
+    for word in text.split():
+        pieces = [word[:6]]
+        i = 6
+        while i < len(word):
+            pieces.append(word[i:i + 5])
+            i += 5
+        for n, piece in enumerate(pieces):
+            if first:
+                u.command(f"set {var} {piece}")
+                first = False
+            elif n == 0:
+                u.command(f"set {var} ${var} {piece}")
+            else:
+                u.command(f"set {var} ${{{var}}}{piece}")
+
+
+def stock_regions(kernel, dtb, initrd):
+    """The images as they go into RAM, checked against each other and the dtb."""
+    regions = [(SK_KADDR, kernel, "kernel"), (SK_DTADDR, dtb, "device tree")]
+    if initrd is not None:
+        regions.append((SK_RDADDR, legacy_ramdisk(initrd, SK_RDADDR), "initramfs"))
+    check_load_map(regions, dtb)
+    return regions
+
+
+def stock_start_from_ram(u, kernel, dtb, initrd, bootargs, trap=True):
+    """Load the images, set the env, and run `bootm` stage by stage, then `bootm go`.
+
+    initrd None mounts a flash root (U-Boot's '-'); else it is loaded and used.
+    bootargs None: the dtb carries the command line (fdt_set_bootargs) and
+    U-Boot's own bootargs are cleared, so `bootm` leaves /chosen/bootargs alone.
+    """
+    for addr, data, name in stock_regions(kernel, dtb, initrd):
+        u.load(name, addr, data)
+    if bootargs is None:
+        u.command("set bootargs")          # cleared: the dtb's /chosen/bootargs stands
+    else:
+        _set_words(u, "x", bootargs)
+        u.command("set bootargs $x")
+    for c in ("set H ffffffff", "set H $H$H", "set fdt_high $H",
+              "set A setenv", "set i initrd_hi", "set c $A $i", "set c ${c}gh $H", "run c",
+              "set B bootm_", "set C boot_", "set D mode", "set E nosec",
+              "set c $A $B$C", "set c $c$D $E", "run c",
+              f"set a {SK_KADDR:x}", f"set r {SK_RDADDR:x}" if initrd is not None else "set r -",
+              f"set f {SK_DTADDR:x}"):
+        u.command(c)
+    print(f"  boot-request word before bootm: {u.boot_word():#x}")
+    for c in ("set k bootm", "set k $k start", "set k $k $a $r", "set k $k $f"):
+        u.command(c)
+    u.checked("run k", "bootm start $a $r $f")
+    u.checked("bootm loados $a", "bootm loados $a")
+    for c in ("set i ramdisk", "set j bootm $i", "set j $j $a"):
+        u.command(c)
+    u.checked("run j", "bootm ramdisk $a")
+    u.checked("bootm fdt $a", "bootm fdt $a")
+    u.checked("bootm prep $a", "bootm prep $a")
+    if u.read(SK_DTADDR, 4) != bytes([0xD0, 0x0D, 0xFE, 0xED]):
+        sys.exit("no device tree at its address after \"bootm prep\"; nothing was started. "
+                 "Unplug the AIO for five seconds: it starts stock.")
+    print(f"  boot-request word after prep: {u.boot_word():#x}")
+    if trap:
+        u.command(f"mw {BOOT_WORD_ADDR} 202")
+        print(f"  crash trap set; boot-request word now {u.boot_word():#x} (0x202 expected)")
+    print("  starting the kernel (bootm go) ...")
+    u.command("bootm go $a")
+
+
+# Over SSH: print the running system's command line, then ask the SPL for its USB
+# loader. Stock has /etc/fb_reboot; OpenIPC writes the boot-request word itself
+# (fb_reboot does no more: devmem 0x0a106138 32 3; sync; reboot).
+REBOOT_TO_LOADER = ("echo \"cmdline: $(cat /proc/cmdline)\"; sync; "
+                    "if [ -x /etc/fb_reboot ]; then PATH=/sbin:/usr/sbin:/bin:/usr/bin /etc/fb_reboot 9311; "
+                    f"else devmem 0x{BOOT_WORD_ADDR} 32 3 && reboot; fi")
+
+
+def ssh_reboot_to_loader(host, save_cmdline=None):
+    """SSH into the AIO (stock, or OpenIPC) and ask the SPL for its USB loader."""
+    cmd = ["ssh", "-o", "HostKeyAlgorithms=+ssh-rsa", "-o", "StrictHostKeyChecking=no",
+           "-o", "UserKnownHostsFile=" + os.devnull, "-o", "LogLevel=ERROR",
+           f"root@{host}", REBOOT_TO_LOADER]
+    if host in ("192.168.3.99", "192.168.3.100"):
+        print(f"sending the USB-loader request to the stock AIO at {host} "
+              "(root password: welcome2fpv, older units artosyn) ...")
+    else:
+        print(f"sending the USB-loader request to the AIO at {host} "
+              "(OpenIPC: its root password) ...")
+    out = b""
+    try:
+        out = subprocess.run(cmd, stdout=subprocess.PIPE, timeout=30).stdout
+    except FileNotFoundError:
+        sys.exit("no ssh client found. Reboot the stock AIO into its USB loader yourself "
+                 "(SSH in and run: PATH=/sbin:/usr/sbin:/bin:/usr/bin /etc/fb_reboot 9311).")
+    except subprocess.TimeoutExpired as e:
+        out = e.output or b""   # the unit reboots and drops the connection: expected
+    text = out.decode("utf-8", "replace")
+    line = next((l[len("cmdline: "):].strip() for l in text.splitlines()
+                 if l.startswith("cmdline: ")), None)
+    if line is None:
+        print("  (no answer: wrong password, or the unit is not reachable?)")
+    else:
+        print(f"  its command line: {line}")
+        pi = next((w for w in line.split() if w.startswith("part_info=")), None)
+        if pi:
+            print(f"  {pi}")
+        if save_cmdline:
+            with open(save_cmdline, "w", encoding="utf-8", newline="\n") as f:
+                f.write(f"host {host} {time.strftime('%Y-%m-%d %H:%M:%S')}\n{line}\n")
+            print(f"  (saved to {save_cmdline})")
+    print("  (the SSH connection drops as the unit reboots -- that is expected)")
+
+
+def boot_via_stock_uboot(a, kernel, dtb, initrd, bootargs):
+    """RAM-boot through stock's own U-Boot loader -- no mask ROM, no CLK bridge."""
+    stock_regions(kernel, dtb, initrd)     # a bad load map stops before the reboot
+    if a.reboot_ssh:
+        ssh_reboot_to_loader(a.reboot_ssh, a.save_cmdline)
+    print("waiting for the stock U-Boot download gadget (1d6b:0100) ...")
+    u = StockUBoot(AIO_LAYOUT, timeout=a.loader_timeout)
+    u.verify()
+    stock_start_from_ram(u, kernel, dtb, initrd, bootargs, trap=not a.no_trap)
+    usb.util.dispose_resources(u.dev)
+    print("kernel started. On the PC a new USB device should appear within a minute or two "
+          "(fpvOS/OpenIPC gadget). If nothing comes up, the kernel did not reach USB; "
+          "power-cycle the AIO to return to stock.")
 
 # ---------------------------------------------------------------- IMGI loader header
 
@@ -465,12 +1016,20 @@ def boot_uboot(a, extra=(), env=None):
         uboot = patch_uboot(uboot, env)
 
     print("session 1: patched SPL + virtual flash")
+    d = _rom()
+    if d is not None:
+        print(f"  ROM device: {({1: 'low', 2: 'full', 3: 'high'}).get(getattr(d, 'speed', None), '?')} speed")
     old = run_session([(VFLASH_BASE, vflash, "vflash"), (FAKE_DEV, fake_dev(), "fake dev"),
                        (load, spl, "spl"), (HDR_ADDR, hdr, "imgi hdr")], timeout=10)
+    watch_usb()
     print("DDR training, waiting for the ROM to come back ...")
-    print("session 2: U-Boot into DDR")
-    run_session([(a.uboot_addr, uboot, "u-boot"), *extra], timeout=20, not_addr=old,
-                regs=[(UBOOT_PTR_REG, a.uboot_addr)])
+    # sram test: the virtual flash again, the same bytes -- shows the ROM's
+    # second session takes a long write at all, before any goes to DDR
+    run_session([(VFLASH_BASE, vflash, "sram test"), (a.uboot_addr, uboot, "u-boot"), *extra],
+                timeout=40, not_addr=old,
+                regs=[(UBOOT_PTR_REG, a.uboot_addr)], probe=(a.uboot_addr, uboot[:4]))
+    _watch["t0"] = None
+    print("U-Boot started")
 
 
 def cmd_uboot(a):
@@ -485,11 +1044,49 @@ def cmd_linux(a):
         # the P1 SKY build's, else the AIO build's
         a.dtb = next((d for d in ("proxima-9311-air.dtb", "artlynk-p1-aio.dtb")
                       if os.path.exists(os.path.join(a.images, d))), "proxima-9311-air.dtb")
-    if a.nand_root and a.dtb == "artlynk-p1-aio.dtb":
-        sys.exit("--nand-root: the AIO has no NAND (its rootfs is a squashfs on the NOR)")
+    if a.nand_root and a.dtb == "artlynk-p1-aio.dtb" and a.via != "stock-uboot":
+        sys.exit("--flash-root on the AIO: only with --via stock-uboot (the mask-ROM path's "
+                 "U-Boot is set up for the SKY's NAND)")
     dtb = read(os.path.join(a.images, a.dtb))
     if kernel[:4] != b"OTRA":
         sys.exit("uImage.ar9311: not the OTRA kernel container")
+
+    if a.via == "stock-uboot":
+        # No mask ROM: stock's SPL trains DDR and starts U-Boot, and we drive
+        # its USB loader. The fingerprints below are the AIO's stock 2.1.2
+        # U-Boot, so this path is for the AIO build only.
+        if a.dtb != "artlynk-p1-aio.dtb":
+            sys.exit("--via stock-uboot is for the P1 SKY AIO build (its stock 2.1.2 U-Boot is "
+                     "the one fingerprinted here); build ar9311_artosyn_artlynk-p1-aio.")
+        initrd = None if a.nand_root else read(os.path.join(a.images, "rootfs.cpio.gz"))
+        if a.nand_root:
+            # The flash boot's command line: the dtb's (post-image.sh:
+            # root=/dev/mtdblock17 = userapp1, init=/init for the overlay in
+            # rootfs_data) plus what the SPL appends when bank 1 boots
+            # (mtdparts=artosyn_qspi:..., which this kernel's spi0.0 ignores,
+            # and part_info=). U-Boot would put its own environment's
+            # bootargs (stock: mem=512m, mtdblock14) in their place if none
+            # were set.
+            bootargs = a.bootargs or dtb_bootargs(dtb)
+            if not bootargs or "root=/dev/mtdblock17" not in bootargs.split():
+                sys.exit(f"--flash-root: {a.dtb}'s command line does not mount userapp1 "
+                         f"(root=/dev/mtdblock17): {bootargs!r}")
+            if not a.bootargs and not a.no_spl_suffix:
+                bootargs += AIO_SPL_BANK1_SUFFIX
+        else:
+            bootargs = a.bootargs or ("console=ttyS0,1152000 earlycon loglevel=7 mem=128M "
+                                      "clk_ignore_unused root=/dev/ram0 rdinit=/init")
+        print(f"  kernel command line: {bootargs}")
+        if not set(bootargs) <= _PLAIN_BOOTARGS:
+            # not through U-Boot's command parser: in the dtb, U-Boot's cleared
+            dtb, bootargs = fdt_set_bootargs(dtb, bootargs), None
+            print("  (it goes in through the device tree's /chosen/bootargs)")
+        boot_via_stock_uboot(a, kernel, dtb, initrd, bootargs)
+        if a.serial:
+            console = UBoot(a.serial)
+            console.stream(a.follow)
+        return
+
     extra = [(KADDR, kernel, "kernel"), (DTADDR, dtb, "dtb")]
     if a.nand_root:
         # With "ubi.mtd=" in its bootargs this U-Boot takes the boot for a
@@ -563,16 +1160,40 @@ def main():
         if name == "linux":
             p.add_argument("--dtb", default=None,
                            help="dtb in --images (default: proxima-9311-air.dtb, else artlynk-p1-aio.dtb)")
-            p.add_argument("--nand-root", action="store_true",
-                           help="no initramfs: mount the rootfs flashed to userapp1 (slot B), whatever slot is active")
+            p.add_argument("--nand-root", "--flash-root", dest="nand_root", action="store_true",
+                           help="no initramfs: mount the rootfs flashed to userapp1 (slot B), whatever "
+                                "slot is active (AIO: --via stock-uboot, the dtb's flash-boot command line)")
             p.add_argument("--bootargs",
                            help="kernel command line (default: initramfs, or with --nand-root the dtb's)")
             p.add_argument("--follow", type=float, default=90, help="seconds of boot log to show")
             p.add_argument("--root-password", help="claim the booted system with this root password")
+            p.add_argument("--via", choices=("maskrom", "stock-uboot"), default="maskrom",
+                           help="maskrom (default): the CLK-bridge mask-ROM path; stock-uboot: "
+                                "no bridge -- drive the AIO's stock U-Boot USB loader (on stock "
+                                "and on our AIO images; use --reboot-ssh to get it there)")
+            p.add_argument("--reboot-ssh", nargs="?", const="192.168.3.99", metavar="HOST",
+                           help="SSH into the AIO (default 192.168.3.99 = stock, else .100; "
+                                "OpenIPC: 192.168.3.104) and reboot it into its USB loader "
+                                "(stock: fb_reboot 9311; OpenIPC: devmem 0xa106138 32 3 + "
+                                "reboot); for --via stock-uboot")
+            p.add_argument("--save-cmdline", metavar="FILE",
+                           help="--reboot-ssh: save the unit's /proc/cmdline (taken just before "
+                                "the reboot) to FILE")
+            p.add_argument("--no-spl-suffix", action="store_true",
+                           help="--flash-root on the AIO: the dtb's command line only, without "
+                                "the mtdparts=/part_info= the SPL appends on a flash boot")
+            p.add_argument("--loader-timeout", type=float, default=60,
+                           help="seconds to wait for the stock U-Boot gadget (--via stock-uboot)")
+            p.add_argument("--no-trap", action="store_true",
+                           help="--via stock-uboot: do not preset the crash-trap boot word (0x202)")
 
     a = ap.parse_args()
     if getattr(a, "root_password", None) and not a.serial:
         ap.error("--root-password needs --serial")
+    if getattr(a, "reboot_ssh", None) and a.via != "stock-uboot":
+        ap.error("--reboot-ssh is for --via stock-uboot")
+    if getattr(a, "save_cmdline", None) and not a.reboot_ssh:
+        ap.error("--save-cmdline needs --reboot-ssh")
     a.fn(a)
 
 
