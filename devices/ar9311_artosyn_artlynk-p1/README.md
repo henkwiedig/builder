@@ -160,7 +160,7 @@ changes is keyed to it:
 | Layout | gpt0/gpt1 partitions, slots of 6 MiB kernel, 45 MiB userapp | romcode, spl0/spl1, `gpt` at 0x90000 (the GPT's disk starts there; update images count offsets from it), backup GPT in the chip's last 33 sectors; slots of 3.6 MiB kernel, 8.2 MiB userapp (`board/ar9311/artlynk-p1-aio.dts`) |
 | Rootfs | UBIFS in a UBI userapp, per-slot `rootfs_data` volume | squashfs written raw to userapp (`rootfs.squashfs`, post-image.sh from `rootfs.tar`); one jffs2 `rootfs_data` for both slots, in what stock leaves unused behind userapp1 (4 MiB) |
 | Slot on the command line | SPL rewrites `ubi.mtd=` (17/18) | SPL rewrites `root=/dev/mtdblockN` (16/17); it also appends its own `mtdparts=artosyn_qspi:...`, which mainline's spi-nor (named `spi0.0`) does not match, so the dtb's partitions stand, numbered as the SPL counts |
-| Kernel | ml-kernel's config + `openipc.config` | the same + `board/ar9311/artlynk-p1-aio.config`, which trims it to fit the slot (Image 12.7 -> 7.4 MB, LZ4 3.62 MB of the slot's 3.80 MB; `CONFIG_RELOCATABLE` stays, the SPL loads at 0x200a0000) |
+| Kernel | ml-kernel's config + `openipc.config` | the same + `board/ar9311/artlynk-p1-aio.config`, which trims it to fit the slot (Image 12.7 -> 7.6 MB, LZ4 3.67 MB of the slot's 3.80 MB; `CONFIG_RELOCATABLE` stays, the SPL loads at 0x200a0000) |
 | Update image | `P1_SKY_<release>_OpenIPC_<sha>.img` | `P1_SKY_AIO_<release>_OpenIPC_<sha>.img`, on the AIO stock image (`BR2_PACKAGE_ARTLYNK_P1_VENDOR_FIRMWARE_AIO`, Drive copy from BetaFPV's "Firmware for Matrix 1S AIO P1 HD VTX") |
 
 `sysupgrade`, `S01fwenv` and `openipc-bsel` tell the flashes apart by the
