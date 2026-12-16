@@ -34,7 +34,6 @@
 # see reset_overlay.
 #
 # An OpenIPC image also gets this system's settings: the U-Boot environment's
-# An OpenIPC image also gets this system's settings: the U-Boot environment's
 # variables and the overlay. On NAND each slot has its own overlay (a UBI
 # volume in its userapp), which gets $OVERLAY_CARRY (passwords, ssh keys,
 # /etc/default, and lifecycled's state: the AR8030 pairing, its paired marker
@@ -52,6 +51,14 @@
 # not), so that hook goes into usr_data (UBIFS on NAND, jffs2 on NOR): it
 # bind-mounts a copy of /etc/passwd with the new hash, then runs stock's run.sh
 # with the hook check disabled.
+#
+# --no_switch writes and checks the slot (each partition read back, on NOR its
+# squashfs mounted) but leaves the GPT as it is: the active slot stays active
+# and the unit boots what it booted before. For a first install, e.g. from a
+# RAM boot on a unit that runs stock: the slot can be tried first (the AIO's
+# usbboot --flash-root), and "openipc-bsel set N" or this again without
+# --no_switch (the partitions already written are skipped) makes it active.
+# Not with -n or --set-password on NOR, whose overlay both slots share.
 
 OVERLAY_CARRY="etc/shadow etc/passwd etc/group etc/hostname etc/TZ etc/custom.ok
 etc/default etc/dropbear root/.ssh lib/firmware/ar8030"
@@ -59,7 +66,7 @@ WORK=/tmp/sysupgrade
 UBI_DEV=7
 UBI_USRDATA=8
 
-image= url= password= reboot=1 force= carry=1 insecure=
+image= url= password= reboot=1 force= carry=1 insecure= switch=1
 
 log() {
 	echo "sysupgrade: $*"
@@ -104,6 +111,8 @@ The running slot is never touched.
   -n, --wipe_overlay    OpenIPC image: start the new slot without this
                         system's settings.
   -x, --no_reboot       Switch to the new slot but do not reboot now.
+  -s, --no_switch       Write and check the slot, but do not make it active:
+                        the unit keeps booting what it boots now.
   -f, --force           Even if the running slot is not the active one.
       --insecure        Skip TLS verification for an https --url.
   -h, --help            Display this help and exit.
@@ -421,6 +430,7 @@ while [ $# -gt 0 ]; do
 	--set-password=*) password=${1#*=} ;;
 	-n | --wipe_overlay) carry= ;;
 	-x | --no_reboot) reboot= ;;
+	-s | --no_switch) switch= ;;
 	-f | --force | --force_all) force=1 ;;
 	--insecure) insecure=-k ;;
 	-h | --help) print_usage; exit 0 ;;
@@ -435,6 +445,11 @@ elif [ -n "$(mtd gpt)" ]; then
 	FLASH=nor
 else
 	echo "sysupgrade: neither gpt0 nor gpt: not a P1 flash layout" >&2
+	exit 1
+fi
+
+if [ -z "$switch" ] && [ "$FLASH" = nor ] && { [ -z "$carry" ] || [ -n "$password" ]; }; then
+	echo "sysupgrade: --no_switch: not with -n or --set-password here (the overlay is both slots')" >&2
 	exit 1
 fi
 
@@ -462,7 +477,7 @@ info=$(arto info "$image")
 if [ "$FLASH" = nand ]; then
 	echo "$info" | grep -q '^flash type 2,' || die "$image: not a P1 SKY (NAND) image -- an AIO one?"
 else
-	echo "$info" | grep -q '^flash type 0,' || die "$image: not a P1 SKY AIO (NOR) image"
+	echo "$info" | grep -q '^flash type 0,' || die "$image: not a P1 SKY AIO (NOR) image -- a P1 SKY air unit's (NAND)?"
 fi
 case "$info" in
 *"customer version OpenIPC,"*) kind=openipc ;;
@@ -484,6 +499,9 @@ if [ -n "$running" ] && [ "$running" != "$active" ] && [ -z "$force" ]; then
 	die "running slot $running, but slot $active is the active one: power-cycle first (-f flashes anyway)"
 fi
 target=$((1 - ${running:-$active}))
+# the active slot is what boots next: --no_switch never writes it
+[ -n "$switch" ] || [ "$target" != "$active" ] ||
+	die "--no_switch: slot $target is the active one (running slot ${running:-RAM}); not written"
 log "$kind image, writing slot $target (running: ${running:-RAM})"
 
 if [ "$kind" = sinyine ]; then
@@ -543,6 +561,19 @@ else
 	stock_password
 fi
 [ "$FLASH" = nand ] && ubidetach -d $UBI_DEV
+
+if [ -z "$switch" ]; then
+	if [ "$FLASH" = nor ]; then
+		mount_new_rootfs || die "userapp$target: the squashfs does not mount"
+		log "userapp$target mounts, its /etc/os-release: $(grep -E '^(OPENIPC_VERSION|GITHUB_VERSION|BUILD_OPTION|VERSION)=' "$WORK/rofs/etc/os-release" | tr '\n' ' ')"
+		umount_new_rootfs
+	fi
+	log "slot $target written and read back; NOT made active: slot $active boots as before"
+	log "(openipc-bsel set $target, or this again without --no_switch, makes it active)"
+	cleanup
+	sync
+	exit 0
+fi
 
 openipc-bsel set "$target" >/dev/null || die "cannot switch to slot $target"
 [ "$(bank check_flash)" = "$target" ] || die "the GPT does not read back slot $target"
