@@ -161,6 +161,16 @@ copy_extra_packages
 echo_c 33 "\nCopying device files"
 cp -afv ${BUILDER_DIR}/${ITEM}/* ${FIRMWARE_DIR}
 
+# The firmware Makefile finds the defconfig with `find ... | grep -m1 $(BOARD)`,
+# a substring match: BOARD=ar9311_artosyn_artlynk-p1 also matches its sibling
+# ar9311_artosyn_artlynk-p1-aio_defconfig from the same device directory, and
+# find's order decides which one gets built (CI built the AIO for the P1).
+# Leave only this device's own defconfig among such siblings.
+find "${BUILDER_DIR}/${ITEM}" -name "*${DEVICE}*_defconfig" ! -name "${DEVICE}_defconfig" |
+while read -r f; do
+    rm -fv "${FIRMWARE_DIR}/${f#${BUILDER_DIR}/${ITEM}/}"
+done
+
 echo_c 33 "\nBuilding the device"
 # Propagate make's status. Without this the script ALWAYS exits 0: the result is
 # discarded, copy_to_archive then runs over an empty output/images and still
