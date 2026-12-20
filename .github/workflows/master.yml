@@ -390,6 +390,15 @@ jobs:
             mv ${STOCKFW} ../${STOCKIMG}
             echo STOCKIMG=${STOCKIMG} >> ${GITHUB_ENV}
           fi
+          # A device with an image for its own update path ships only that:
+          # the generic OpenIPC sysupgrade .tgz next to it is never flashed
+          # (the Ascent's sysupgrade takes the Ascent_H_Sky_*.img), and next
+          # to it in a release it only invites flashing the wrong file.
+          if [ ! -z ${STOCKFW} ]; then
+            NORFW= NANDFW=
+            echo NORFW= >> ${GITHUB_ENV}
+            echo NANDFW= >> ${GITHUB_ENV}
+          fi
           # The P1's again for SinYine's F1 TX (same board), named for its
           # goggles' update (SinYine_F1_TX_<date>_*, newest date first).
           EXTRAFW=$(find output/images -maxdepth 1 -name 'SinYine_F1_TX_*_OpenIPC_*.bin' | head -1)
@@ -529,7 +538,7 @@ jobs:
       # consumes within the run -- so a push that could not reach openipc.org
       # can be re-run days later. Optional, so is this.
       - name: Upload report
-        if: github.event_name != 'pull_request' && (env.NORFW || env.NANDFW)
+        if: github.event_name != 'pull_request' && (env.NORFW || env.NANDFW || env.STOCKIMG)
         uses: actions/upload-artifact@v4
         continue-on-error: true
         with:

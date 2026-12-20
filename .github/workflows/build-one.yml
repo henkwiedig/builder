@@ -244,6 +244,15 @@ jobs:
             mv ${STOCKFW} ../${STOCKIMG}
             echo STOCKIMG=${STOCKIMG} >> ${GITHUB_ENV}
           fi
+          # A device with an image for its own update path ships only that:
+          # the generic OpenIPC sysupgrade .tgz next to it is never flashed
+          # (the Ascent's sysupgrade takes the Ascent_H_Sky_*.img), and next
+          # to it in a release it only invites flashing the wrong file.
+          if [ ! -z ${STOCKFW} ]; then
+            NORFW= NANDFW=
+            echo NORFW= >> ${GITHUB_ENV}
+            echo NANDFW= >> ${GITHUB_ENV}
+          fi
           EXTRAFW=$(find output/images -maxdepth 1 -name 'SinYine_F1_TX_*_OpenIPC_*.bin' | head -1)
           if [ ! -z ${EXTRAFW} ]; then
             EXTRAIMG=$(basename ${EXTRAFW} | sed 's/_OpenIPC_[^_]*\.bin$/_OpenIPC.bin/')
