@@ -9,7 +9,7 @@ on:
         description: 'Builder commit SHA to build (optional; defaults to current branch HEAD). Use this from `git bisect run` or for one-off historic rebuilds.'
         required: false
       firmware_ref:
-        description: 'Firmware ref (SHA/tag/branch) to clone — for cross-repo bisect of size/regression issues. Defaults to firmware HEAD.'
+        description: 'Firmware ref (SHA/tag/branch) to clone — for cross-repo bisect of size/regression issues. Defaults to the commit pinned in firmware.rev; master builds the firmware tip.'
         required: false
       firmware_repo:
         description: 'Firmware repo URL to clone (defaults to OpenIPC/firmware). Point at a fork to build unmerged changes together with firmware_ref.'
@@ -281,7 +281,7 @@ jobs:
             platform=${{ inputs.platform }}
             firmware_repo=${{env.FW_SRC_URL}}
             firmware_commit=${{env.FW_SRC_COMMIT}}
-            firmware_ref=${{ inputs.firmware_ref || 'default branch' }}
+            firmware_ref=${{ inputs.firmware_ref || 'firmware.rev' }}
             one_off=true
             request_issue=${{ inputs.request_issue }}
             request_not_honoured=${{ env.REQUEST_KEPT }}

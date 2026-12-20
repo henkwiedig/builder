@@ -1,0 +1,16 @@
+# The OpenIPC/firmware commit builder.sh builds every device on (full SHA).
+#
+# Upstream moves daily, and a build at its tip picks up whatever landed that
+# day: on 12-18 fw_printenv's patch 0013 made the P1's first boot take ~10
+# minutes and an OTA'd unit looked dead. With the pin, the same builder commit
+# builds the same firmware tree until this line changes.
+#
+# Override for one build: OPENIPC_FW_REV=<sha|tag|branch> (build-one.yml's
+# firmware_ref), OPENIPC_FW_REV=master for upstream's tip.
+#
+# To move it: build the devices you care about with OPENIPC_FW_REV=<new sha>,
+# check them on hardware, then put the new SHA here.
+#
+# d95b37c: sysupgrade -ub/-ue (#3291), 2026-12-19; release nightly-bisect-d3170d6
+# (P1, P1 SKY AIO, SinYine F1 TX, Ascent Lite) was built on it.
+d95b37c23b2c0aebe2e9e04bfa85672f4c4164a6

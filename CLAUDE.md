@@ -26,8 +26,10 @@ image builds and (ideally) boots on hardware.
 
 What `builder.sh <device>` does, in order:
 1. `git pull` (self-update the builder repo).
-2. `rm -rf openipc` then clone `OpenIPC/firmware` — HEAD by default, or the ref in
-   `$OPENIPC_FW_REV` if set (used for cross-repo bisects; see build-one.yml).
+2. `rm -rf openipc` then fetch `OpenIPC/firmware` at the commit pinned in `firmware.rev`
+   (shallow), or at the ref in `$OPENIPC_FW_REV` if set (cross-repo bisects, see
+   build-one.yml; `master` for upstream's tip). Move the pin only after building and
+   hardware-checking the devices on the new commit (see `firmware.rev`).
 3. `copy_extra_packages` — copy `package/*` into `openipc/general/package/` and append a
    `source "...Config.in"` line for each into the external tree's `Config.in`.
 4. Copy `devices/<device>/*` over the firmware tree (defconfig, overlay, excludes, board).

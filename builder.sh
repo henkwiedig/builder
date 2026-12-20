@@ -129,13 +129,26 @@ git pull
 rm -rf openipc
 # OPENIPC_FW_REPO selects the firmware repo to clone (default: OpenIPC/firmware)
 # — point it at a fork to build changes that are not merged upstream yet.
-# OPENIPC_FW_REV pins a specific ref (branch, tag, or SHA) on that repo for
-# cross-repo bisect of size/regression issues — set by build-one.yml's
-# firmware_ref input. When unset, clones HEAD of the default branch as before.
+# The firmware commit is pinned in firmware.rev. OPENIPC_FW_REV overrides it
+# with any ref (branch, tag, or SHA) on that repo, e.g. for cross-repo bisect
+# of size/regression issues (build-one.yml's firmware_ref input), or master
+# for upstream's tip.
 FW_REPO="${OPENIPC_FW_REPO:-https://github.com/OpenIPC/firmware.git}"
+if [ -z "$OPENIPC_FW_REV" ]; then
+    OPENIPC_FW_REV=$(sed -e 's/#.*//' "${BUILDER_DIR}/firmware.rev" 2>/dev/null | awk 'NF { print $1; exit }')
+    [ -n "$OPENIPC_FW_REV" ] || { echo_c 31 "\nfirmware.rev names no firmware commit"; exit 64; }
+fi
 if [ ! -d "$FIRMWARE_DIR" ]; then
-    if [ -n "$OPENIPC_FW_REV" ]; then
-        echo_c 33 "\nDownloading Firmware @ ${OPENIPC_FW_REV}"
+    echo_c 33 "\nDownloading Firmware @ ${OPENIPC_FW_REV}"
+    # Shallow first: GitHub serves a full SHA, a branch or a tag on its own.
+    # A short SHA can't be fetched that way; that takes the full clone.
+    if git init -q "$FIRMWARE_DIR" &&
+        git -C "$FIRMWARE_DIR" remote add origin "$FW_REPO" &&
+        git -C "$FIRMWARE_DIR" fetch -q --depth=1 origin "$OPENIPC_FW_REV" &&
+        git -C "$FIRMWARE_DIR" checkout -q FETCH_HEAD; then
+        :
+    else
+        rm -rf "$FIRMWARE_DIR"
         git clone "$FW_REPO" "$FIRMWARE_DIR" || exit 1
         # A ref missing from the selected repo would leave its default branch
         # checked out; without this the build proceeds and may publish an
@@ -143,9 +156,6 @@ if [ ! -d "$FIRMWARE_DIR" ]; then
         # transient clone/build failure, so the caller can fail fast instead
         # of retrying a deterministic miss through the backoff budget.
         git -C "$FIRMWARE_DIR" checkout "$OPENIPC_FW_REV" || exit 64
-    else
-        echo_c 33 "\nDownloading Firmware"
-        git clone --depth=1 "$FW_REPO" "$FIRMWARE_DIR" || exit 1
     fi
     cd "$FIRMWARE_DIR" || exit 1
 else
