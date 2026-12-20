@@ -38,7 +38,10 @@ patches U-Boot (skip its USB-upgrade loop, default env with a `bootm` of the
 loaded images) so it autoboots -- no UART needed. `--serial` (1152000 baud,
 nothing else holding the port) shows the boot log and, with
 `--root-password`, claims the fresh system. How and why: see the script's
-docstring. Networking: RNDIS gadget, board at 192.168.3.104.
+docstring. Networking: the USB port is a network adapter, board at
+192.168.3.104; the computer gets an address by DHCP (192.168.3.30-40, no
+router, a host route to the board). RNDIS for Windows, CDC Ethernet (a second
+USB configuration) for macOS, Linux and Android phones; see `usb-gadget`.
 
 ## NAND install and updates
 

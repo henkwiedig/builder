@@ -1,18 +1,39 @@
 #!/bin/sh
 #
 # Compose the USB network gadget on the AR9311's dwc2 controller, so a host
-# plugged into the USB port sees the air unit as a network adapter.
+# plugged into the USB port sees the air unit as a network adapter and gets
+# an address from it by DHCP.
 #
-# The stock P1 kernel (4.9.38) has configfs RNDIS and ECM built in. RNDIS is
-# used because Windows binds it driverless given the Microsoft OS
-# descriptors composed below; macOS and Linux speak it too.
+# Two USB configurations, one network function each, so that every host finds
+# one it has a driver for:
+#   1  RNDIS  Windows takes configuration 1 and binds its built-in RNDIS
+#             driver, given the Microsoft OS descriptors composed below.
+#   2  ECM    Linux, Android and macOS skip a first RNDIS configuration when
+#             there is another (Linux: usb/core/generic.c) and take this one.
+#             Android's kernel has no RNDIS host driver, macOS none at all.
+# Each function has its own netdev (usb0 and usb1); only the one in the
+# configuration the host chose ever gets carrier. Both carry the unit's
+# address, and ignore_routes_with_linkdown makes the kernel route over the
+# live one. Each gets its own DHCP server.
+#
+# DHCP hands out no router and no DNS server (the host keeps its internet
+# route), but a host route to the unit itself (options 121 and 249). A
+# computer with the goggles plugged in as well (192.168.3.100, the same /24)
+# then still sends 192.168.3.104 down this cable. The pool, .30-.40, is
+# disjoint from the goggles' .10-.20.
+#
+# The ECM function's host-side MAC has the locally-administered bit clear:
+# Android takes a wired interface only if it is named eth<n>, and Linux names
+# a CDC Ethernet link usb<n> when that bit is set. The prefix 48:6f:73:74
+# ("Host") is not assigned to anyone in the IEEE list.
 #
 # Next to the network adapter the host gets a removable drive with nothing
 # in it, a card reader without a card: /usr/sbin/netfeed-video puts a small
 # image with the sender scripts in while the unit takes video from a
 # computer (and takes it out again), which neither plugs the gadget anew nor
 # touches the network. Read-only. It needs CONFIG_USB_CONFIGFS_MASS_STORAGE;
-# on a kernel without it the gadget is the network adapter alone.
+# on a kernel without it the gadget is the network adapter alone. The same
+# drive is in both configurations.
 #
 # dwc2 is dr_mode = "otg" in the stock DT and comes up as a device on its
 # own when plugged into a host; there is no usb_role switch on this kernel,
@@ -23,23 +44,26 @@ set -e
 GADGET_NAME=openipc
 GADGET=/sys/kernel/config/usb_gadget/${GADGET_NAME}
 FUNC=rndis.usb0
+ECM=ecm.usb1
 STICK=mass_storage.usb0
 
 # U-Boot env knobs, all optional:
-#   usbnet        rndis | off      (default rndis)
+#   usbnet        on | rndis | off (default on: RNDIS + ECM; rndis: RNDIS only)
 #   usbnet_ip     CIDR address for the camera end   (default 192.168.3.104/24)
-#   usbnet_dhcp   1 | 0            (default 0 — manual ip config)
-#   usbnet_devmac / usbnet_hostmac  locally-administered MACs
+#   usbnet_dhcp   1 | 0            (default 1 — DHCP server for the host)
+#   usbnet_devmac / usbnet_hostmac  locally-administered MACs (RNDIS, and the
+#                 unit's side of ECM)
+#   usbnet_ecmhostmac  host-side MAC of ECM (default 48:6f:73:74:00:02)
 env_get() { fw_printenv -n "$1" 2>/dev/null || true; }
 
-MODE=$(env_get usbnet);        MODE=${MODE:-rndis}
+MODE=$(env_get usbnet);        MODE=${MODE:-on}
 ADDR=$(env_get usbnet_ip);     ADDR=${ADDR:-192.168.3.104/24}
-DHCP=$(env_get usbnet_dhcp);   DHCP=${DHCP:-0}
+DHCP=$(env_get usbnet_dhcp);   DHCP=${DHCP:-1}
 DEV_MAC=$(env_get usbnet_devmac);   DEV_MAC=${DEV_MAC:-02:1a:11:00:00:01}
 HOST_MAC=$(env_get usbnet_hostmac); HOST_MAC=${HOST_MAC:-02:1a:11:00:00:02}
+ECM_HOST_MAC=$(env_get usbnet_ecmhostmac); ECM_HOST_MAC=${ECM_HOST_MAC:-48:6f:73:74:00:02}
 
-DHCPD_CONF=/tmp/udhcpd.usb0.conf
-DHCPD_LEASES=/tmp/udhcpd.usb0.leases
+DHCP_POOL="30 40"
 
 die() { echo "usb-gadget: $*" >&2; exit 1; }
 
@@ -131,6 +155,12 @@ compose() {
 		echo 5162001 > "$GADGET/functions/$FUNC/os_desc/interface.rndis/sub_compatible_id"
 	fi
 
+	# ECM for everyone else; a kernel without it leaves RNDIS alone.
+	if [ "$MODE" = "on" ] && mkdir "$GADGET/functions/$ECM" 2>/dev/null; then
+		echo "$DEV_MAC"      > "$GADGET/functions/$ECM/dev_addr"
+		echo "$ECM_HOST_MAC" > "$GADGET/functions/$ECM/host_addr"
+	fi
+
 	# The empty drive, behind the network function so that one keeps its
 	# interface numbers. Vendor, product and revision of the SCSI inquiry
 	# are 8, 16 and 4 characters.
@@ -142,24 +172,40 @@ compose() {
 		printf '%-8s%-16s%-4s' OpenIPC deskcast 0100 > "$L/inquiry_string" 2>/dev/null || true
 	fi
 
+	# Configuration 1 first: the order of the mkdirs is the order of the
+	# configuration descriptors, and Windows takes the first.
 	mkdir -p "$GADGET/configs/c.1/strings/0x409"
 	echo "RNDIS" > "$GADGET/configs/c.1/strings/0x409/configuration"
 	echo 250     > "$GADGET/configs/c.1/MaxPower"
-
 	ln -s "$GADGET/functions/$FUNC" "$GADGET/configs/c.1/" 2>/dev/null || true
 	[ -d "$GADGET/functions/$STICK" ] &&
 		ln -s "$GADGET/functions/$STICK" "$GADGET/configs/c.1/" 2>/dev/null || true
+
+	if [ -d "$GADGET/functions/$ECM" ]; then
+		mkdir -p "$GADGET/configs/c.2/strings/0x409"
+		echo "ECM" > "$GADGET/configs/c.2/strings/0x409/configuration"
+		echo 250   > "$GADGET/configs/c.2/MaxPower"
+		ln -s "$GADGET/functions/$ECM" "$GADGET/configs/c.2/" 2>/dev/null || true
+		[ -d "$GADGET/functions/$STICK" ] &&
+			ln -s "$GADGET/functions/$STICK" "$GADGET/configs/c.2/" 2>/dev/null || true
+	fi
+
 	# The OS descriptors are per-configuration, so os_desc has to point at the
 	# config that carries the function.
 	[ -d "$GADGET/os_desc" ] &&
 		ln -s "$GADGET/configs/c.1" "$GADGET/os_desc/" 2>/dev/null || true
 }
 
-# Never fails: callers run under `set -e` and assign this with IF=$(iface),
+# The netdevs of both functions (an unbound one reads "(unnamed net_device)").
+# Never fails: callers run under `set -e` and assign this with IFS_UP=$(ifaces),
 # which would abort the script on a non-zero status before they get a chance
 # to report anything useful. They check for an empty result instead.
-iface() {
-	cat "$GADGET/functions/$FUNC/ifname" 2>/dev/null || true
+ifaces() {
+	for f in "$FUNC" "$ECM"; do
+		n=$(cat "$GADGET/functions/$f/ifname" 2>/dev/null || true)
+		[ -n "$n" ] && [ -e "/sys/class/net/$n" ] && echo "$n"
+	done
+	true
 }
 
 start_dhcpd() {
@@ -168,24 +214,28 @@ start_dhcpd() {
 
 	ip=${ADDR%%/*}
 	base=${ip%.*}
-	: > "$DHCPD_LEASES"
-	cat > "$DHCPD_CONF" <<EOF
+	set -- "$1" $DHCP_POOL
+	: > "/tmp/udhcpd.$1.leases"
+	cat > "/tmp/udhcpd.$1.conf" <<EOF
 interface	$1
-start		${base}.10
-end		${base}.20
-lease_file	$DHCPD_LEASES
-pidfile		/tmp/udhcpd.usb0.pid
+start		${base}.$2
+end		${base}.$3
+lease_file	/tmp/udhcpd.$1.leases
+pidfile		/tmp/udhcpd.$1.pid
 option	subnet	255.255.255.0
-option	router	$ip
+option	staticroutes	${ip}/32 ${ip}
+option	msstaticroutes	${ip}/32 ${ip}
 option	lease	86400
 EOF
-	udhcpd -S "$DHCPD_CONF" 2>/dev/null || echo "usb-gadget: udhcpd failed to start"
+	udhcpd -S "/tmp/udhcpd.$1.conf" 2>/dev/null || echo "usb-gadget: udhcpd on $1 failed to start"
 }
 
 stop_dhcpd() {
-	[ -f /tmp/udhcpd.usb0.pid ] || return 0
-	kill "$(cat /tmp/udhcpd.usb0.pid)" 2>/dev/null || true
-	rm -f /tmp/udhcpd.usb0.pid
+	for p in /tmp/udhcpd.usb*.pid; do
+		[ -f "$p" ] || continue
+		kill "$(cat "$p")" 2>/dev/null || true
+		rm -f "$p"
+	done
 }
 
 # Binds the gadget to the controller. With the drive in it the controller may
@@ -195,7 +245,7 @@ bind_udc() {
 	echo "$1" > "$GADGET/UDC" 2>/dev/null && return 0
 	if [ -d "$GADGET/functions/$STICK" ]; then
 		echo "usb-gadget: no bind with the drive, network adapter alone" >&2
-		rm -f "$GADGET/configs/c.1/$STICK"
+		rm -f "$GADGET/configs/c.1/$STICK" "$GADGET/configs/c.2/$STICK"
 		rmdir "$GADGET/functions/$STICK" 2>/dev/null || true
 	fi
 	echo "$1" > "$GADGET/UDC"
@@ -204,8 +254,8 @@ bind_udc() {
 up() {
 	case "$MODE" in
 		off) echo "usb-gadget: disabled (usbnet=off)"; return 0 ;;
-		rndis) ;;
-		*) die "unknown usbnet mode '$MODE' (expected rndis or off)" ;;
+		on|rndis) ;;
+		*) die "unknown usbnet mode '$MODE' (expected on, rndis or off)" ;;
 	esac
 
 	compose
@@ -221,23 +271,27 @@ up() {
 	UDC=$(udc_name) || die "no UDC registered (dr_mode should be \"otg\" or \"peripheral\")"
 	bind_udc "$UDC"
 
-	IF=$(iface)
-	[ -n "$IF" ] || die "gadget bound but no netdev appeared"
+	IFS_UP=$(ifaces)
+	[ -n "$IFS_UP" ] || die "gadget bound but no netdev appeared"
 
-	ip addr flush dev "$IF" 2>/dev/null || true
-	ip addr add "$ADDR" dev "$IF"
-	ip link set dev "$IF" up
-
-	start_dhcpd "$IF"
-	echo "usb-gadget: $IF up on $ADDR (rndis, UDC $UDC)"
+	for IF in $IFS_UP; do
+		# Both netdevs hold the address; only the host's choice has carrier.
+		echo 1 > "/proc/sys/net/ipv4/conf/$IF/ignore_routes_with_linkdown" 2>/dev/null || true
+		ip addr flush dev "$IF" 2>/dev/null || true
+		ip addr add "$ADDR" dev "$IF"
+		ip link set dev "$IF" up
+		start_dhcpd "$IF"
+	done
+	echo "usb-gadget: $(echo $IFS_UP) up on $ADDR (dhcp=$DHCP, UDC $UDC)"
 }
 
 down() {
 	stop_dhcpd
 	[ -d "$GADGET" ] || return 0
 
-	IF=$(iface)
-	[ -n "$IF" ] && ip link set dev "$IF" down 2>/dev/null || true
+	for IF in $(ifaces); do
+		ip link set dev "$IF" down 2>/dev/null || true
+	done
 
 	# Unbind first so the host sees a clean disconnect rather than a device
 	# that stops answering. configfs rmdir is strict about ordering: links
@@ -246,11 +300,14 @@ down() {
 	[ -e "$GADGET/UDC" ] && echo "" > "$GADGET/UDC" 2>/dev/null || true
 
 	rm -f "$GADGET/os_desc/c.1"
-	rm -f "$GADGET/configs/c.1/$STICK"
-	rm -f "$GADGET/configs/c.1/$FUNC"
+	rm -f "$GADGET/configs/c.2/$STICK" "$GADGET/configs/c.2/$ECM"
+	rm -f "$GADGET/configs/c.1/$STICK" "$GADGET/configs/c.1/$FUNC"
+	rmdir "$GADGET/configs/c.2/strings/0x409" 2>/dev/null || true
+	rmdir "$GADGET/configs/c.2"               2>/dev/null || true
 	rmdir "$GADGET/configs/c.1/strings/0x409" 2>/dev/null || true
 	rmdir "$GADGET/configs/c.1"               2>/dev/null || true
 	rmdir "$GADGET/functions/$STICK"          2>/dev/null || true
+	rmdir "$GADGET/functions/$ECM"            2>/dev/null || true
 	rmdir "$GADGET/functions/$FUNC"           2>/dev/null || true
 	rmdir "$GADGET/strings/0x409"             2>/dev/null || true
 	rmdir "$GADGET"                           2>/dev/null || true
@@ -263,7 +320,13 @@ status() {
 	echo "udc       : $(udc_name || echo '(none)')"
 	if [ -d "$GADGET" ]; then
 		echo "gadget    : composed, UDC='$(cat "$GADGET/UDC" 2>/dev/null)'"
-		echo "netdev    : $(iface || echo '(none)')"
+		for f in "$FUNC" "$ECM"; do
+			[ -d "$GADGET/functions/$f" ] || continue
+			n=$(cat "$GADGET/functions/$f/ifname" 2>/dev/null || true)
+			c=$(cat "/sys/class/net/$n/carrier" 2>/dev/null || echo 0)
+			[ "$c" = 1 ] && c="in use" || c="idle"
+			echo "netdev    : ${n:-(none)} (${f%%.*}, $c)"
+		done
 		if [ -d "$GADGET/functions/$STICK" ]; then
 			echo "drive     : $(cat "$GADGET/functions/$STICK/lun.0/file" 2>/dev/null | grep . || echo '(empty)')"
 		else
