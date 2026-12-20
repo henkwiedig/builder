@@ -61,7 +61,13 @@ BR2_TOOLCHAIN_EXTERNAL_CXX=y
 # Kernel
 BR2_LINUX_KERNEL=y
 BR2_LINUX_KERNEL_CUSTOM_TARBALL=y
-BR2_LINUX_KERNEL_CUSTOM_TARBALL_LOCATION="https://github.com/openipc/linux/archive/$(OPENIPC_KERNEL).tar.gz"
+# Pinned to a commit of OpenIPC/linux's hisilicon-hi3516cv6xx branch, not its
+# tip ($(OPENIPC_KERNEL).tar.gz): firmware.rev doesn't pin the kernel, and the
+# branch moves daily (255ca19 on 12-17 put the SPI NAND on one data line).
+# 8c4e62c is the kernel of release nightly-bisect-d3170d6, bench-tested 12-19.
+# To move it: build with the new SHA here, check the unit (NAND read speed,
+# boot, link), then commit.
+BR2_LINUX_KERNEL_CUSTOM_TARBALL_LOCATION="https://github.com/openipc/linux/archive/8c4e62c19ead6dc0a1d37a6f8e649d33b4e1117e.tar.gz"
 BR2_LINUX_KERNEL_USE_CUSTOM_CONFIG=y
 BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE="$(EXTERNAL_VENDOR)/board/$(OPENIPC_SOC_FAMILY)/$(BR2_OPENIPC_SOC_MODEL).generic.config"
 # The shared hi3516cv6xx.generic.config above ships with CONFIG_TUN off --
