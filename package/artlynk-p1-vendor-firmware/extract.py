@@ -50,9 +50,11 @@ Google Drive copy, the newest cache/vendor-images/P1_SKY_AIO_v*.img) and
 stock-image names it instead; without it there is no stock-image, never the
 SKY one (a NAND image for a NOR board).
 
-Best-effort throughout, same contract as ascent-vendor-firmware: a missing
-image or host tool prints a warning and leaves the artifact out; this script
-never fails the build. Host prerequisites (not Buildroot packages):
+Fails the build, like ascent-vendor-firmware, when a stock image or host tool
+is missing or a blob the image needs can't be extracted: an image without
+them has no video or no working radio. Only the stock baseband image
+(reference only) and the USB-boot files are optional. Host prerequisites
+(not Buildroot packages):
 python-lzo (pip install python-lzo), ubi_reader (pip install ubi_reader);
 unsquashfs comes from $HOST_DIR (host-squashfs).
 """
@@ -74,7 +76,7 @@ SKY_PRODUCTS = (b"P1_SKY", b"HM")
 FLASH_NAND = 2
 FLASH_NOR = 0
 
-# stock rootfs path -> output name
+# stock rootfs path -> output name; all required but OPTIONAL_ROOTFS_FILES
 ROOTFS_FILES = {
     "usr/usrdata/ar813x/bb_demo_air.img": "ar8030.img",
     "usr/usrdata/ar813x/bb_config_air.json": "bb_config_air.json",
@@ -82,10 +84,20 @@ ROOTFS_FILES = {
     "usr/usrdata/tunning/nt99235_tuning_preview_fpv.bin": "nt99235-tuning-preview-fpv.bin",
     "usr/usrdata/tunning/sc231_tuning_preview_fpv.bin": "sc231ai-tuning-preview-fpv.bin",
 }
+# the stock P1 baseband image, kept for reference only (the target runs the Ascent one)
+OPTIONAL_ROOTFS_FILES = {"usr/usrdata/ar813x/bb_demo_air.img"}
 
 
 def warn(msg):
     print(f"artlynk-p1-vendor-firmware: WARNING: {msg}", file=sys.stderr)
+
+
+class VendorFirmwareError(Exception):
+    pass
+
+
+def fail(msg):
+    raise VendorFirmwareError(msg)
 
 
 def sky_image(img):
@@ -137,28 +149,27 @@ def find_image(binaries_dir, file_id, release, env_name="ARTLYNK_P1_VENDOR_IMG",
 
 def extract_rootfs_files(userapp_img, out, tmp, host_dir):
     if not shutil.which("ubireader_extract_images"):
-        warn("ubireader_extract_images not found (pip install ubi_reader) - no rootfs blobs")
-        return
+        fail("ubireader_extract_images not found (pip install ubi_reader)")
     unsquashfs = Path(host_dir, "bin/unsquashfs") if host_dir else None
     unsquashfs = str(unsquashfs) if unsquashfs and unsquashfs.exists() else shutil.which("unsquashfs")
     if not unsquashfs:
-        warn("unsquashfs not found - no rootfs blobs")
-        return
+        fail("unsquashfs not found")
     ubi_out = tmp / "ubi"
     subprocess.run(["ubireader_extract_images", "-o", str(ubi_out), str(userapp_img)],
                    check=True, stdout=subprocess.DEVNULL)
     vols = [p for p in ubi_out.rglob("*") if p.is_file() and p.read_bytes()[:4] == b"hsqs"]
     if not vols:
-        warn("no squashfs volume in the stock userapp UBI image")
-        return
+        fail("no squashfs volume in the stock userapp UBI image")
     root = tmp / "root"
     subprocess.run([unsquashfs, "-no-xattrs", "-d", str(root), str(vols[0]), *ROOTFS_FILES],
                    check=True, stdout=subprocess.DEVNULL)
     for src, name in ROOTFS_FILES.items():
         if (root / src).is_file():
             shutil.copy(root / src, out / name)
-        else:
+        elif src in OPTIONAL_ROOTFS_FILES:
             warn(f"stock rootfs has no {src}")
+        else:
+            fail(f"stock rootfs has no {src}")
     gz = out / "chagall.bin.gz"
     if gz.is_file():
         (out / "wave521c_k3_codec_fw.bin").write_bytes(gzip.decompress(gz.read_bytes()))
@@ -212,8 +223,7 @@ def make_ap_config(out):
     ascent = HERE.parent / "ar8030/files/lib/firmware/ar8030/ar8030.json"
     stock = out / "bb_config_air.json"
     if not (ascent.is_file() and stock.is_file()):
-        warn("no Ascent ar8030.json or stock bb_config_air.json - no p1_ascent_air.json")
-        return
+        fail("no Ascent ar8030.json or stock bb_config_air.json - no p1_ascent_air.json")
     p1, cfg = json.loads(stock.read_text()), json.loads(ascent.read_text())
     cfg["baseband"]["power_calibration"] = ascent_power_calibration(p1["baseband"]["power_calibration"])
     cfg["baseband"]["basic"]["power"] = p1["baseband"]["basic"]["power"]
@@ -236,20 +246,18 @@ def main():
                          "P1_SKY_AIO_v[0-9]*.img")
         why = aio_image(aio) if aio else f"{aio_release}.img not found"
         if why:
-            warn(f"{why} - no OpenIPC update image for the P1 SKY AIO")
+            fail(f"{why} - no OpenIPC update image for the P1 SKY AIO")
         else:
             print(f"artlynk-p1-vendor-firmware: update image layout from {aio}")
             (out / "stock-image").write_text(f"{aio.resolve()}\n{aio.stem}\n")
 
     img = find_image(binaries_dir, file_id, release)
     if img is None:
-        warn(f"stock P1 SKY image not found (set ARTLYNK_P1_VENDOR_IMG or put {release}.img in "
-             "cache/vendor-images/) - building without AR8030/codec/ISP firmware")
-        return 0
+        fail(f"stock P1 SKY image not found (set ARTLYNK_P1_VENDOR_IMG or put {release}.img in "
+             "cache/vendor-images/)")
     why = sky_image(img)
     if why:
-        warn(f"{img}: {why} - building without AR8030/codec/ISP firmware")
-        return 0
+        fail(f"{img}: {why}")
     print(f"artlynk-p1-vendor-firmware: using {img}")
     if not aio_release:
         (out / "stock-image").write_text(f"{img.resolve()}\n{img.stem}\n")
@@ -260,8 +268,7 @@ def main():
         r = subprocess.run([sys.executable, str(HERE / "p1_ota_extract.py"), str(img), str(parts)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         if r.returncode != 0 or not parts.is_dir():
-            warn(f"OTA extraction failed (python-lzo installed?): {r.stderr.strip()[-300:]}")
-            return 0
+            fail(f"OTA extraction failed (python-lzo installed?): {r.stderr.strip()[-300:]}")
 
         for name in ("loader.bin", "uboot0.img", "vendor.img"):
             if (parts / name).is_file():
@@ -271,11 +278,12 @@ def main():
             i = d.find(FDT_MAGIC)
             if i >= 0:
                 (out / "p1.dtb").write_bytes(d[i:i + struct.unpack_from(">I", d, i + 4)[0]])
-        if (parts / "userapp0.img").is_file():
-            try:
-                extract_rootfs_files(parts / "userapp0.img", out, tmp, host_dir)
-            except subprocess.CalledProcessError as e:
-                warn(f"stock rootfs extraction failed: {e}")
+        if not (parts / "userapp0.img").is_file():
+            fail("no userapp0.img in the stock image")
+        try:
+            extract_rootfs_files(parts / "userapp0.img", out, tmp, host_dir)
+        except subprocess.CalledProcessError as e:
+            fail(f"stock rootfs extraction failed: {e}")
 
     make_ap_config(out)
     for f in sorted(out.iterdir()):
@@ -286,6 +294,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except Exception as e:  # never fail the build
-        warn(f"unexpected error: {e}")
-        sys.exit(0)
+    except VendorFirmwareError as e:
+        print(f"artlynk-p1-vendor-firmware: ERROR: {e}", file=sys.stderr)
+        sys.exit(1)

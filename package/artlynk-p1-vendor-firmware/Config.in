@@ -17,8 +17,8 @@ config BR2_PACKAGE_ARTLYNK_P1_VENDOR_FIRMWARE
 	  cache/vendor-images/<release>.img (or ARTLYNK_P1_VENDOR_IMG);
 	  without it, the device's scripts/fetch-vendor-img.sh downloads
 	  BetaFPV's copy from Google Drive (file id in the .mk). See
-	  extract.py for host prerequisites. Missing pieces are skipped
-	  with a warning, never a build failure.
+	  extract.py for host prerequisites. A missing stock image or
+	  blob fails the build.
 
 config BR2_PACKAGE_ARTLYNK_P1_VENDOR_FIRMWARE_AIO
 	bool "P1 SKY AIO (SPI-NOR) update image layout"

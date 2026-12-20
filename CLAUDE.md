@@ -187,8 +187,11 @@ via `SITE_METHOD = local`), `demo-openipc`. Read the package `Config.in` help te
   entire ~12k-line dry-run trace. Setting it produces no error, just silently never runs.
 - Fetching proprietary vendor binaries at build time instead of committing them, so they never
   enter git history (this repo is public): a `_PRE_BUILD_HOOKS` entry runs a fetch script that
-  downloads/extracts the binary fresh every build and, on failure (no network, an upstream
-  format change), just installs without it rather than failing. Plain config (`ar8030.json`)
+  downloads/extracts the binary fresh every build. The vendor extractors
+  (`package/ascent-vendor-firmware`, `package/artlynk-p1-vendor-firmware`) fail the build when
+  they can't (no network, an upstream format change): a green image without `ar8030.img` has no
+  link (the 12-18 P1 SKY AIO). The stock images stay in `cache/vendor-images/`, so only the
+  first build needs the network. Plain config (`ar8030.json`)
   still ships committed; only actual binary blobs are treated this way. Fetched artifacts also
   get archived into `$(BINARIES_DIR)` (e.g. `output/images/ar8030.img`) alongside
   `fitImage`/`rootfs.ubi`/etc — any package can do this, `$(BINARIES_DIR)` is a plain global
@@ -237,12 +240,11 @@ via `SITE_METHOD = local`), `demo-openipc`. Read the package `Config.in` help te
   itself is extended to also scan device-owned `general/package/*` (tried once, reverted — not
   worth the extra `builder.sh` surface for this).
 - Reading a UBI image (`ubireader_extract_files`, used by `extract.py` above) is a plain **host
-  prerequisite**, not a Buildroot dependency: `pip install --user ubi_reader` if you want it.
+  prerequisite**, not a Buildroot dependency: `pip install --user ubi_reader`.
   Deliberately not vendored as a hermetic Buildroot host package — that would need current PyPI
   `ubi_reader`'s `lzallright`, a Rust pyo3 extension with no existing Buildroot package (dragging
-  in a full `host-rust` toolchain for what's otherwise a small pure-Python tool). Missing it is a
-  silent, best-effort skip (no `ar8030.img`, no sensor tuning that build), never a build failure
-  — see `extract.py`'s own `warn()` calls.
+  in a full `host-rust` toolchain for what's otherwise a small pure-Python tool). Missing it
+  fails the build in `extract.py`, like a failed download.
 - The Google Drive file id of CADDX's vendor zip is owned by `ascent-vendor-firmware.mk`
   (`ASCENT_VENDOR_FIRMWARE_VENDOR_FILE_ID`), not hardcoded in `fetch-vendor-img.sh` — the .mk
   passes it to `extract.py` as an argument, which threads it through to the shell script via a

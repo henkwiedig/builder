@@ -37,19 +37,19 @@ package's $(@D), which is how those packages' respective INSTALL steps
 pick them up (this package's own DEPENDENCIES edge guarantees this has
 already run by then).
 
-Best-effort throughout: no network, Google Drive's scrape breaking (see
-fetch-vendor-img.sh), no `ubireader_extract_files` on PATH -- any failure
-here just leaves BINARIES_DIR without whichever artifact couldn't be
-produced and prints a warning; it must never fail the build.
+Fails the build when it can't produce ar8030.img and the sensor tuning
+(no network, Google Drive's scrape breaking -- see fetch-vendor-img.sh --,
+no `ubireader_extract_files` on PATH): an image without them has no radio
+link. Once downloaded, the vendor image stays in cache/vendor-images/, so a
+later build needs no network for it.
 
 `ubireader_extract_files` (reads files out of the raw UBI image) is a
 plain host prerequisite here, NOT a Buildroot dependency: install it with
-`pip install --user ubi_reader` if you want ar8030.img/sensor tuning
-fetched automatically. Deliberately not vendored as a hermetic host-*
+`pip install --user ubi_reader`. Deliberately not vendored as a hermetic host-*
 package (that would need PyPI's current `ubi_reader` release's
 `lzallright`, a Rust pyo3 extension with no existing Buildroot package --
 dragging in a full host-rust toolchain for what is otherwise a small
-pure-Python tool). Missing it just means this build skips both artifacts.
+pure-Python tool).
 """
 
 import os
@@ -108,6 +108,11 @@ def warn(msg: str) -> None:
     print(f"ascent-vendor-firmware: {msg}", file=sys.stderr)
 
 
+def fail(msg: str) -> int:
+    print(f"ascent-vendor-firmware: ERROR: {msg}", file=sys.stderr)
+    return 1
+
+
 def slice_usrdata(vendor_img: Path) -> bytes:
     data = vendor_img.read_bytes()
     magic = struct.unpack("<I", data[:4])[0]
@@ -152,7 +157,7 @@ def find_one(root: Path, name: str) -> Path:
 def main() -> int:
     if len(sys.argv) != 3:
         print("usage: extract.py <binaries-dir> <vendor-file-id>", file=sys.stderr)
-        return 0
+        return 1
 
     # See this file's docstring: BINARIES_DIR (always <builder-repo>/
     # openipc/output/images) is the one stable way to find the long-lived
@@ -172,8 +177,7 @@ def main() -> int:
 
     ubireader = shutil.which("ubireader_extract_files")
     if ubireader is None:
-        warn("ubireader_extract_files not found on PATH (pip install --user ubi_reader)")
-        return 0
+        return fail("ubireader_extract_files not found on PATH (pip install --user ubi_reader)")
 
     try:
         subprocess.run(
@@ -181,16 +185,14 @@ def main() -> int:
             check=True, env={**os.environ, "FILE_ID": vendor_file_id},
         )
     except subprocess.CalledProcessError:
-        warn("could not fetch the vendor image")
-        return 0
+        return fail("could not fetch the vendor image")
 
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
         try:
             usrdata = slice_usrdata(vendor_img)
         except (ValueError, IndexError, struct.error) as e:
-            warn(f"could not parse the vendor image ({e})")
-            return 0
+            return fail(f"could not parse the vendor image ({e})")
 
         usrdata_path = work / "usrdata.bin"
         usrdata_path.write_bytes(usrdata)
@@ -202,22 +204,21 @@ def main() -> int:
                 check=True, capture_output=True, text=True,
             )
         except subprocess.CalledProcessError as e:
-            warn(f"ubireader_extract_files failed ({e.stderr.strip()[-200:]})")
-            return 0
+            return fail(f"ubireader_extract_files failed ({e.stderr.strip()[-200:]})")
 
         binaries_dir.mkdir(parents=True, exist_ok=True)
 
         try:
             fw_img = find_one(extracted, VENDOR_FIRMWARE_IMG)
         except FileNotFoundError as e:
-            warn(f"{e} not found in the extracted usrdata volume -- no ar8030.img this build")
+            return fail(f"{e} not found in the extracted usrdata volume")
         else:
             shutil.copyfile(fw_img, binaries_dir / "ar8030.img")
             print(f"ascent-vendor-firmware: wrote {binaries_dir}/ar8030.img")
 
         sensor_files = sorted(extracted.rglob(VENDOR_SENSOR_GLOB))
         if not sensor_files:
-            warn(f"no {VENDOR_SENSOR_GLOB} found in the extracted usrdata volume -- no sensor tuning this build")
+            return fail(f"no {VENDOR_SENSOR_GLOB} found in the extracted usrdata volume")
         else:
             sensors_out.mkdir(parents=True, exist_ok=True)
             n_ct = 0

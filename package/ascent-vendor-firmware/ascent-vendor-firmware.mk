@@ -24,11 +24,11 @@ ASCENT_VENDOR_FIRMWARE_LICENSE = PROPRIETARY (fetches CADDX vendor firmware; not
 # entirely, only ever means editing this one line.
 ASCENT_VENDOR_FIRMWARE_VENDOR_FILE_ID = 1_IXl5OaJPVny78kg80CSn3FpWzYXQg3U
 
-# No Buildroot dependency for reading the UBI image -- extract.py just
-# shells out to `ubireader_extract_files` if it happens to be on PATH
-# (pip install --user ubi_reader) and best-effort skips (no ar8030.img,
-# no sensor tuning that build) if it isn't. See extract.py's docstring
-# for why this isn't a hermetic host-* package dependency.
+# No Buildroot dependency for reading the UBI image -- extract.py shells
+# out to `ubireader_extract_files` on PATH (pip install --user ubi_reader)
+# and fails the build without it, as it does when the vendor image can't
+# be fetched (no ar8030.img = no link). See extract.py's docstring for why
+# this isn't a hermetic host-* package dependency.
 
 define ASCENT_VENDOR_FIRMWARE_BUILD_CMDS
 	python3 $(ASCENT_VENDOR_FIRMWARE_PKGDIR)/extract.py $(BINARIES_DIR) $(ASCENT_VENDOR_FIRMWARE_VENDOR_FILE_ID)
