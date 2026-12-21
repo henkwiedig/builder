@@ -3,13 +3,13 @@
 Open8030 is an open radio firmware for the AR8030 (Zephyr, MIT). These images are built from source alone:
 no stock firmware goes into them.
 
-Source: Open8030 branch `open8030` at 97dc927 = gehee/Open8030 `next` 6efc12c plus two commits
+Source: Open8030 branch `open8030` at 8920956 = gehee/Open8030 `main` 82d8018 plus two commits
 (`AR_EXPLICIT_IO_DOMAINS`; port and ring sizes at build time). Our video uses port 2, so port 2 is the
 big port.
 
 | file | profile | md5 |
 |---|---|---|
-| betafpv-p1-air.img | profiles/betafpv-p1-air.c | 37e664abd1341a33cf843d1441332ccc |
+| betafpv-p1-air.img | profiles/betafpv-p1-air.c | b58d108f30d2a5a7b5628600cb7822be |
 
 Rebuild (identical output):
 
