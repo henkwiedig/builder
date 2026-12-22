@@ -349,23 +349,25 @@ WATCHDOG_STALE_S=6
 #
 # AR8030_OPEN8030_TX_ARGS (/etc/default): more tx arguments while the chip
 # runs Open8030 (/run/ar8030.firmware, written when it is loaded), after
-# AR8030_TRANSPORT_TX_ARGS so they win; unset, -B 16384. The chip queues as
+# AR8030_TRANSPORT_TX_ARGS so they win; unset, -B 32768. The chip queues as
 # much video as the socket's TX size, which tx asks for with -B (64 KiB by
 # default), under stock and Open8030 alike, and in a fade that queue drains
 # at the new, low rate: up to 57 KiB seen in flight, 0.3-0.6 s of video at
-# MCS 1. Open8030 on the P1 keeps the full rate with 16 KiB (19.4 Mbit/s
-# at MCS 12, frame mode 2; 8 KiB cost 15 %). Whoop flights through the
-# same spot (2026-12-21/22): the worst frame at a dip 59-143 ms with
-# 64 KiB, 42-78 ms with 16 KiB at most dips though they went deeper; two
-# still reached 0.4-0.6 s, while nearly every radio frame was being
-# resent. Open8030 only because only Open8030 has been measured and flown
-# with 16 KiB; stock's full rate with it is untested.
+# MCS 1. Whoop flights through the same spot (2026-12-21/22): the worst
+# frame at a dip 59-143 ms with 64 KiB, 42-78 ms with 16 KiB at most dips
+# (frame mode 2). But one radio block of frame mode 1 carries up to 24 KB:
+# with 16 KiB the queue ran full every few seconds even at MCS 12, tx's
+# writes waited and its rate control cut to 15 fps, and dips reached 0.2-0.4
+# s. 32 KiB holds a block with room to spare: frame mode 1 flight, dips down
+# to 1 dB, worst frame 47-99 ms, no fps cuts, 0 frames lost (2026-12-22).
+# Open8030 only because only Open8030 has been flown with it; stock queues
+# the same way.
 start_tx() {
 	mkdir -p "$RUNDIR"
 	rm -f "$PIDFILE"
 	txargs=$AR8030_TRANSPORT_TX_ARGS
 	if [ "$(cat /run/ar8030.firmware 2>/dev/null)" = open8030 ]; then
-		o8030_args="-B 16384"
+		o8030_args="-B 32768"
 		[ -n "${AR8030_OPEN8030_TX_ARGS+set}" ] && o8030_args=$AR8030_OPEN8030_TX_ARGS
 		txargs="$txargs $o8030_args"
 	fi

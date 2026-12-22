@@ -36,8 +36,8 @@ AR8030_LIFECYCLED_ARGS="--bind-gpio 0 --http-port 8899"
 AR8030_FIRMWARE="stock"
 
 # Added to AR8030_TRANSPORT_TX_ARGS while the chip runs Open8030; unset, the
-# init script uses -B 16384 (a 16 KiB TX queue in the chip instead of 64 KiB:
-# fewer late frames when a fade sets in -- see start_tx() there). Stock
-# queues the same way, but has not been tested with 16 KiB. Empty adds
-# nothing.
-# AR8030_OPEN8030_TX_ARGS="-B 16384"
+# init script uses -B 32768 (a 32 KiB TX queue in the chip instead of 64 KiB:
+# fewer late frames when a fade sets in, and still one whole radio block of
+# frame mode 1 -- see start_tx() there). Stock queues the same way, but has
+# not been flown with it. Empty adds nothing.
+# AR8030_OPEN8030_TX_ARGS="-B 32768"
