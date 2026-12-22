@@ -17,6 +17,16 @@
 # native_net=0 and use the previous version of this file from git
 # history (manual iface starting ar8030-tun -d ar_net0 -i 192.168.100.1
 # -u 0 -p 3).
+#
+# The goggles' address entry stays in use for 10 minutes past its expiry
+# (kernel: 5 s, then asked again). Asking needs the uplink, and the uplink
+# can carry nothing for minutes on end (the short frame at uplink MCS 1):
+# the flight controller's OSD to the goggles (msposd, air to ground only)
+# stopped about 50 s into such a run, flight and bench 2026-12-22. A new
+# address on the goggles still gets here: they announce theirs whenever
+# ar_net0 comes up (sbc-groundstations' ar8030-net0), any ARP from them
+# updates the entry, and a link drop flushes it (30-ifdown.sh).
 iface ar_net0 inet static
 	address 192.168.100.1
 	netmask 255.255.255.0
+	post-up echo 600 > /proc/sys/net/ipv4/neigh/ar_net0/delay_first_probe_time
