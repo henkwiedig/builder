@@ -346,12 +346,32 @@ WATCHDOG_STALE_S=6
 # The pidfile holds tx's own pid, not the subshell's, so tx-stop's kill
 # reaches tx itself; start_tx returns only once it is written, so a
 # tx-start right behind this one finds tx running.
+#
+# AR8030_OPEN8030_TX_ARGS (/etc/default): more tx arguments while the chip
+# runs Open8030 (/run/ar8030.firmware, written when it is loaded), after
+# AR8030_TRANSPORT_TX_ARGS so they win; unset, -B 16384. The chip queues as
+# much video as the socket's TX size, which tx asks for with -B (64 KiB by
+# default), under stock and Open8030 alike, and in a fade that queue drains
+# at the new, low rate: up to 57 KiB seen in flight, 0.3-0.6 s of video at
+# MCS 1. Open8030 on the P1 keeps the full rate with 16 KiB (19.4 Mbit/s
+# at MCS 12, frame mode 2; 8 KiB cost 15 %). Whoop flights through the
+# same spot (2026-12-21/22): the worst frame at a dip 59-143 ms with
+# 64 KiB, 42-78 ms with 16 KiB at most dips though they went deeper; two
+# still reached 0.4-0.6 s, while nearly every radio frame was being
+# resent. Open8030 only because only Open8030 has been measured and flown
+# with 16 KiB; stock's full rate with it is untested.
 start_tx() {
 	mkdir -p "$RUNDIR"
 	rm -f "$PIDFILE"
+	txargs=$AR8030_TRANSPORT_TX_ARGS
+	if [ "$(cat /run/ar8030.firmware 2>/dev/null)" = open8030 ]; then
+		o8030_args="-B 16384"
+		[ -n "${AR8030_OPEN8030_TX_ARGS+set}" ] && o8030_args=$AR8030_OPEN8030_TX_ARGS
+		txargs="$txargs $o8030_args"
+	fi
 	(
 		trap - EXIT
-		"$DAEMON" -v $AR8030_TRANSPORT_TX_ARGS >>"$LOGFILE" 2>&1 &
+		"$DAEMON" -v $txargs >>"$LOGFILE" 2>&1 &
 		pid=$!
 		echo "$pid" >"$PIDFILE"
 		wait "$pid"

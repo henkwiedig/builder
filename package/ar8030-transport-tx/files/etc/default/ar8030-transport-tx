@@ -34,3 +34,10 @@ AR8030_LIFECYCLED_ARGS="--bind-gpio 0 --http-port 8899"
 # ground too (AR8030_FIRMWARE in its /etc/default/ar8030); takes effect at
 # the next start of this script (or a reboot).
 AR8030_FIRMWARE="stock"
+
+# Added to AR8030_TRANSPORT_TX_ARGS while the chip runs Open8030; unset, the
+# init script uses -B 16384 (a 16 KiB TX queue in the chip instead of 64 KiB:
+# fewer late frames when a fade sets in -- see start_tx() there). Stock
+# queues the same way, but has not been tested with 16 KiB. Empty adds
+# nothing.
+# AR8030_OPEN8030_TX_ARGS="-B 16384"
