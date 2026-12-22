@@ -3,14 +3,15 @@
 Open8030 is an open radio firmware for the AR8030 (Zephyr, MIT). These images are built from source alone:
 no stock firmware goes into them.
 
-Source: Open8030 branch `open8030` at ec33629 = gehee/Open8030 `main` 82d8018 plus four commits
-(`AR_EXPLICIT_IO_DOMAINS`; port and ring sizes at build time; the ground's uplink kept at MCS 2 or above
-under the short frame; host event 13 for retransmissions). Our video uses port 2, so port 2 is the big
-port.
+Source: Open8030 branch `open8030` at ba08186 = gehee/Open8030 `main` 82d8018 plus ten commits
+(`AR_EXPLICIT_IO_DOMAINS`; port and ring sizes at build time; host event 13 for retransmissions; the AP
+keeps a connected ground on its slot headers; the ground's uplink at MCS 2 or above under the short
+frame, set by the AP; the AP's uplink quality to the ground; frame mode 1; a refused socket write
+answered once more after 20 ms quiet). Our video uses port 2, so port 2 is the big port.
 
 | file | profile | md5 |
 |---|---|---|
-| betafpv-p1-air.img | profiles/betafpv-p1-air.c | ba22d9f340598ad44b7176f5ff2a1bd6 |
+| betafpv-p1-air.img | profiles/betafpv-p1-air.c | f430011105e05cea50132916179ee8b3 |
 
 Rebuild (identical output):
 
