@@ -104,6 +104,7 @@ BR2_PACKAGE_AR8030_TRANSPORT_TX=y
 # (/etc/default/ar8030-transport-tx).
 BR2_PACKAGE_OPEN8030_FIRMWARE=y
 BR2_PACKAGE_OPEN8030_FIRMWARE_PROFILE="betafpv-p1-air"
+BR2_PACKAGE_OPEN8030_FIRMWARE_CFLAGS="-DAR_ROLE_AP -DAR_FACTORY_OPTIONAL -DAR_PINS_BEFORE_FACTORY -DAR_EXPLICIT_IO_DOMAINS -DAR_SOCKET_BIG_PORT=2u -DAR_SOCKET_TX_CAPACITY=65536u"
 # Video: waybeam's ar9311 backend (NT99235 or SC231AI V4L2 camera -> wave5 H.265 ->
 # frame-shm://venc_frames, which ar8030-transport-tx sends over the link),
 # pinned in package/waybeam/waybeam.mk.
