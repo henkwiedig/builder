@@ -8,7 +8,7 @@ pinned to commit `3bb948de`) into three pieces of the OpenIPC rootfs:
 | `artosyn_drv.ko` | `/lib/modules/<ver>/extra/` | out-of-tree host driver, USB and/or SDIO |
 | `daemon` | `/usr/bin/ar8030d` | RPC daemon; owns the char device, serves clients |
 | `libar8030_client.so` | `/usr/lib/` | `bb_*` client API (+ headers in staging) |
-| `bb_pair` | `/usr/bin/ar8030-pair` | pair/bind utility (optional, default on) |
+| `bb_pair` | `/usr/libexec/ar8030/bb_pair` | pair/bind utility, run by ar8030-lifecycled under stock (optional, default on); the command line `ar8030-pair` comes from ar8030-transport |
 | `ar8030_usb_test_tool` | `/usr/bin/ar8030-usb-loader` | rom-code fw loader (optional, default off) |
 | `cmd_dbg`, `ota`, `app`, `net_dev_demo` | `/usr/bin/ar8030-*` | vendor demos (optional, default off) |
 

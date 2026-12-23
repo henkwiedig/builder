@@ -87,6 +87,8 @@ define AR8030_TRANSPORT_TX_INSTALL_TARGET_CMDS
 		$(TARGET_DIR)/usr/bin/ar8030-linkctl
 	$(INSTALL) -D -m 0755 $(@D)/lifecycled/ar8030-lifecycled \
 		$(TARGET_DIR)/usr/bin/ar8030-lifecycled
+	$(INSTALL) -D -m 0755 $(@D)/lifecycled/ar8030-pair \
+		$(TARGET_DIR)/usr/bin/ar8030-pair
 	$(INSTALL) -D -m 0755 $(@D)/still/ar8030-still \
 		$(TARGET_DIR)/usr/bin/ar8030-still
 	$(INSTALL) -D -m 0644 $(@D)/still/overheat.h265 \

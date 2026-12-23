@@ -175,7 +175,7 @@ endef
 ifeq ($(BR2_PACKAGE_AR8030_PAIR_TOOL),y)
 define AR8030_INSTALL_PAIR_TOOL
 	$(INSTALL) -D -m 0755 $(AR8030_BUILDDIR)/dev_helper/bb_pair/bb_pair \
-		$(TARGET_DIR)/usr/bin/ar8030-pair
+		$(TARGET_DIR)/usr/libexec/ar8030/bb_pair
 endef
 endif
 
@@ -225,7 +225,7 @@ endif
 ifeq ($(BR2_PACKAGE_AR8030_FIRMWARE),y)
 # ar8030.json (plain config) is committed and installed, unless the fetch
 # script left the board's own in vendor-firmware/ (the BetaFPV P1's, generated
-# from its stock image): the one name every tool defaults to, ar8030-pair's
+# from its stock image): the one name every tool defaults to, the pairing's
 # persisted peer included. ar8030.img
 # is an unlicensed vendor binary blob -- not committed -- so it's only
 # installed when AR8030_FETCH_VENDOR_FIRMWARE (above) managed to fetch one
