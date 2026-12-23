@@ -21,6 +21,9 @@
 # refresh map (ml-kernel-patches 0014), with the bitrate held at the target;
 # it needs a map refresh style (racing with refreshStyle auto).
 # Not the Ascent's -S: the ar9311 backend has no timing sidecar.
+# No -B here: under Open8030 the init script adds -B 32768 by itself (a
+# 32 KiB TX queue in the chip, AR8030_OPEN8030_TX_ARGS in the package
+# default); under stock tx keeps its 64 KiB. A -B here would apply to both.
 AR8030_TRANSPORT_TX_ARGS="-C pi -n 500 -D 4 -F 3000"
 
 # AR8030 reset: GPIO23 (bank1 line0), active low. Only drivable through the
@@ -71,3 +74,8 @@ AR8030_LIFECYCLED_ARGS="--http-port 8899 --bind-gpio 42 --soc-temp-cmd /usr/bin/
 # rows for them go to the goggles). Both ends the same; takes effect at the
 # next start of S65ar8030-transport-tx or a reboot. See the package default.
 AR8030_FIRMWARE="stock"
+
+# Flight log for test flights (/etc/init.d/S99flightlog, in RAM): tx's whole
+# log across relinks (/tmp/tx-all.log) and the radio's retransmission events
+# (/tmp/retxwatch-flight.txt), each capped at 2 MB. Off by default.
+# AR8030_FLIGHTLOG="true"

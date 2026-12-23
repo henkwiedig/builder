@@ -1,0 +1,80 @@
+#!/bin/sh
+#
+# Flight log in RAM, for test flights. Off unless AR8030_FLIGHTLOG="true" in
+# /etc/default/ar8030-transport-tx (a settings file, so it outlives a
+# sysupgrade; this script comes with the image).
+#
+# - /tmp/tx-all.log: tx's whole log across relinks. S65 empties its own log
+#   (/tmp/ar8030/ar8030-transport-tx.log) at every tx start, so a flight's
+#   earlier links are gone after a relink.
+# - /tmp/retxwatch-flight.txt: the radio's retransmission events
+#   (ar8030-linkctl retx-watch), from 10 s after boot.
+# - /tmp/flightlog-clock.txt: the uptime at the start, to line the files
+#   up with the goggles' clock.
+#
+# Each file is capped at 2 MB (checked every minute, the older part kept
+# as .1). /tmp is RAM: fetch the files before the P1 loses power.
+
+[ -r /etc/default/ar8030-transport-tx ] && . /etc/default/ar8030-transport-tx
+
+TXLOG=/tmp/ar8030/ar8030-transport-tx.log
+OUT_TX=/tmp/tx-all.log
+OUT_RETX=/tmp/retxwatch-flight.txt
+PIDFILE=/var/run/flightlog.pid
+CAP_BYTES=2097152
+
+cap() {
+	size=$(wc -c <"$1" 2>/dev/null) || return 0
+	[ "$size" -gt "$CAP_BYTES" ] || return 0
+	cp "$1" "$1.1" && : >"$1"
+}
+
+# The logger itself, in its own session: stop takes down its whole group.
+run() {
+	cat /proc/uptime >/tmp/flightlog-clock.txt
+	tail -n +1 -F "$TXLOG" >>"$OUT_TX" 2>&1 &
+	(
+		sleep 10
+		while :; do
+			ar8030-linkctl retx-watch
+			sleep 2
+		done
+	) >>"$OUT_RETX" 2>&1 &
+	while sleep 60; do
+		cap "$OUT_TX"
+		cap "$OUT_RETX"
+	done
+}
+
+case "$1" in
+start)
+	if [ "x$AR8030_FLIGHTLOG" != "xtrue" ]; then
+		exit 0
+	fi
+	if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+		echo "flightlog already running"
+		exit 0
+	fi
+	echo "Starting flightlog (RAM, /tmp)..."
+	setsid "$0" run </dev/null >/dev/null 2>&1 &
+	echo $! >"$PIDFILE"
+	;;
+stop)
+	if [ -f "$PIDFILE" ]; then
+		kill -TERM -- "-$(cat "$PIDFILE")" 2>/dev/null
+		rm -f "$PIDFILE"
+	fi
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+run)
+	run
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac
