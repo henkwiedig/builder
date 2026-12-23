@@ -24,7 +24,7 @@
 # OPEN8030_FIRMWARE_PYTHON: a Python that already has requirements-build.txt,
 # in place of the venv. OPEN8030_FIRMWARE_HOST_PYTHON: the build host's
 # python3 the venv is made from.
-OPEN8030_FIRMWARE_VERSION = f96b22ee348e16d6bb0d0498b966affd344d63a8
+OPEN8030_FIRMWARE_VERSION = 4a469f2868c896c6198e63f61a0eca0cab545730
 OPEN8030_FIRMWARE_SITE = https://github.com/gehee/Open8030.git
 OPEN8030_FIRMWARE_SITE_METHOD = git
 OPEN8030_FIRMWARE_LICENSE = MIT
