@@ -380,13 +380,15 @@ jobs:
           # the stock CADDX_PCTool flasher (the device reads only the version
           # tokens after "Ascent_H_Sky"), the BetaFPV P1's for the goggles' air
           # unit update and sysupgrade (P1_SKY_*.img, P1_SKY_AIO_*.img for the
-          # AIO; the P1 has no .tgz). Fixed
-          # name, so the rolling releases replace it instead of collecting one
-          # per builder commit; the rest of the name is free-form.
+          # AIO; the P1 has no .tgz). The
+          # name keeps the builder commit (..._OpenIPC_<sha>.img), or two builds
+          # on the same stock release cannot be told apart once downloaded; the
+          # vendors' updaters ignore that part. publish deletes the superseded
+          # one from the rolling releases (drop_superseded).
           STOCKFW=$(find output/images -maxdepth 1 \( -name 'Ascent_H_Sky_*_OpenIPC_*.img' \
             -o -name 'P1_SKY_*_OpenIPC_*.img' \) | head -1)
           if [ ! -z ${STOCKFW} ]; then
-            STOCKIMG=$(basename ${STOCKFW} | sed 's/_OpenIPC_[^_]*\.img$/_OpenIPC.img/')
+            STOCKIMG=$(basename ${STOCKFW})
             mv ${STOCKFW} ../${STOCKIMG}
             echo STOCKIMG=${STOCKIMG} >> ${GITHUB_ENV}
           fi
@@ -403,7 +405,7 @@ jobs:
           # goggles' update (SinYine_F1_TX_<date>_*, newest date first).
           EXTRAFW=$(find output/images -maxdepth 1 -name 'SinYine_F1_TX_*_OpenIPC_*.bin' | head -1)
           if [ ! -z ${EXTRAFW} ]; then
-            EXTRAIMG=$(basename ${EXTRAFW} | sed 's/_OpenIPC_[^_]*\.bin$/_OpenIPC.bin/')
+            EXTRAIMG=$(basename ${EXTRAFW})
             mv ${EXTRAFW} ../${EXTRAIMG}
             echo EXTRAIMG=${EXTRAIMG} >> ${GITHUB_ENV}
           fi
@@ -704,6 +706,39 @@ jobs:
             done
           }
 
+          # The stock-format images carry the builder commit in their name, so
+          # --clobber never replaces them on a rolling release: delete the ones
+          # this build supersedes, after its own are up. Only for a device this
+          # build has an image of -- one that failed keeps its previous image.
+          # A failed delete leaves an extra file, no reason to fail the nightly.
+          drop_superseded() { # <tag> <file>...
+            local tag="$1" assets family f old new
+            shift
+            if ! assets=$(gh release view "$tag" --json assets --jq '.assets[].name'); then
+              echo "::warning::${tag}: cannot list the assets; superseded images stay"
+              return 0
+            fi
+            for family in Ascent_H_Sky_ P1_SKY_AIO_ P1_SKY_v SinYine_F1_TX_; do
+              new=
+              for f in "$@"; do
+                case "${f##*/}" in "$family"*) new=${f##*/} ;; esac
+              done
+              if [ -z "$new" ]; then
+                continue
+              fi
+              while IFS= read -r old; do
+                case "$old" in
+                  "$new") ;;
+                  "$family"*)
+                    echo "[${tag}] deleting ${old}, superseded by ${new}"
+                    gh_retry gh release delete-asset "$tag" "$old" --yes ||
+                      echo "::warning::${tag}: could not delete ${old}"
+                    sleep 1 ;;
+                esac
+              done <<< "$assets"
+            done
+          }
+
           NOTES=$(printf 'sha=%s\nshort=%s\nbuilt_at=%s\n' "$HEAD_SHA" "$SHORT_SHA" "$BUILT_AT")
 
           # Releases carry firmware and nothing else. The per-device size
@@ -731,11 +766,13 @@ jobs:
             gh_retry gh release edit nightly --notes "$NOTES"
             gh_retry gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/nightly" -f sha="$HEAD_SHA" -F force=true
             upload_paced nightly "${IMAGES[@]}"
+            drop_superseded nightly "${IMAGES[@]}"
 
             # --- latest: legacy alias ---
             ensure_release latest
             gh_retry gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/latest" -f sha="$HEAD_SHA" -F force=true
             upload_paced latest "${IMAGES[@]}"
+            drop_superseded latest "${IMAGES[@]}"
 
             # --- latest: the wfbng images under their fpv names ---
             # The variant was fpv until it was renamed wfbng, after the wfb-ng

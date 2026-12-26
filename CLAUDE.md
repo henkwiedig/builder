@@ -69,9 +69,8 @@ What `builder.sh <device>` does, in order:
   skips the ASW repack with a warning. Drops the result straight into `BINARIES_DIR`
   (`output/images/Ascent_H_Sky_<sdk>_<app>_<qa>_OpenIPC_<builder-sha>.img`; the device's
   upgrade daemon only accepts names of that shape) — `builder.sh` does not archive it, it just
-  sits in `output/images/`. CI renames it to `Ascent_H_Sky_<sdk>_<app>_<qa>_OpenIPC.img` (a
-  fixed name, so the rolling `nightly`/`latest` releases replace it rather than collect one per
-  builder commit) and uploads it next to the `.tgz`. In practice the vendor image is often already cached by
+  sits in `output/images/`. CI uploads it under that name; `publish` deletes the
+  superseded one from the rolling `nightly`/`latest` releases. In practice the vendor image is often already cached by
   the time this runs: `package/ascent-vendor-firmware`'s build step downloads the same
   file earlier in the same build, and `fetch-vendor-img.sh` is a no-op on a warm cache.
 

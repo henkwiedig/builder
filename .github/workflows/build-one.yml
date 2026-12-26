@@ -235,12 +235,12 @@ jobs:
             fi
           fi
 
-          # Caddx Ascent Lite and BetaFPV P1 stock-format images, fixed name --
-          # see master.yml.
+          # Caddx Ascent Lite and BetaFPV P1 stock-format images, with the
+          # builder commit in the name -- see master.yml.
           STOCKFW=$(find output/images -maxdepth 1 \( -name 'Ascent_H_Sky_*_OpenIPC_*.img' \
             -o -name 'P1_SKY_*_OpenIPC_*.img' \) | head -1)
           if [ ! -z ${STOCKFW} ]; then
-            STOCKIMG=$(basename ${STOCKFW} | sed 's/_OpenIPC_[^_]*\.img$/_OpenIPC.img/')
+            STOCKIMG=$(basename ${STOCKFW})
             mv ${STOCKFW} ../${STOCKIMG}
             echo STOCKIMG=${STOCKIMG} >> ${GITHUB_ENV}
           fi
@@ -255,7 +255,7 @@ jobs:
           fi
           EXTRAFW=$(find output/images -maxdepth 1 -name 'SinYine_F1_TX_*_OpenIPC_*.bin' | head -1)
           if [ ! -z ${EXTRAFW} ]; then
-            EXTRAIMG=$(basename ${EXTRAFW} | sed 's/_OpenIPC_[^_]*\.bin$/_OpenIPC.bin/')
+            EXTRAIMG=$(basename ${EXTRAFW})
             mv ${EXTRAFW} ../${EXTRAIMG}
             echo EXTRAIMG=${EXTRAIMG} >> ${GITHUB_ENV}
           fi
